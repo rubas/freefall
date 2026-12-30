@@ -497,6 +497,18 @@ pub struct Options {
     /// Append private session events to a JSONL file.
     #[arg(long, value_name = "FILE")]
     pub trace: Option<PathBuf>,
+    /// Record each desktop or sandbox session (events, screen, microphone) for --review. Kept for 14 days.
+    #[arg(long, conflicts_with = "no_record_sessions")]
+    record_sessions: bool,
+    /// Don't record sessions, overriding config.toml.
+    #[arg(long, conflicts_with = "record_sessions")]
+    no_record_sessions: bool,
+    /// List recorded sessions and exit.
+    #[arg(long, conflicts_with = "review")]
+    pub sessions: bool,
+    /// Print the summary and timeline of a recorded session, by ID or "latest", and exit.
+    #[arg(long, value_name = "ID")]
+    pub review: Option<String>,
     /// Send typed goals to a parent Codex model that directs Skydive (metered, audio off by default).
     #[arg(
         long,
@@ -825,6 +837,14 @@ impl Options {
         }
     }
 
+    pub fn record_sessions(&self) -> bool {
+        if self.mode.is_remote() || self.no_record_sessions {
+            false
+        } else {
+            self.record_sessions || self.loaded_config.record_sessions.unwrap_or(false)
+        }
+    }
+
     pub fn wake_word_enabled(&self) -> bool {
         if self.no_wake_word {
             false
@@ -977,6 +997,8 @@ impl Options {
             (self.no_typewriter, "--no-typewriter"),
             (self.task_memory, "--task-memory"),
             (self.no_task_memory, "--no-task-memory"),
+            (self.record_sessions, "--record-sessions"),
+            (self.no_record_sessions, "--no-record-sessions"),
             (self.auto_connect, "--auto-connect"),
             (self.play_audio, "--play-audio"),
             (self.speaker_device.is_some(), "--speaker-device"),
@@ -1096,6 +1118,10 @@ impl Options {
         ensure!(
             !self.mode.is_remote() || !(self.task_memory || self.reset_task_memory),
             "Task memory is available for desktop and sandbox sessions only"
+        );
+        ensure!(
+            !self.mode.is_remote() || !self.record_sessions,
+            "Only desktop and sandbox sessions can be recorded"
         );
         if self.reset_task_memory {
             return Ok(());
@@ -1440,6 +1466,18 @@ pub fn ydotool_socket() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sessions_are_recorded_only_on_request_and_never_for_remote_devices() {
+        assert!(!Options::parse_from(["freefall"]).record_sessions());
+        assert!(Options::parse_from(["freefall", "--record-sessions"]).record_sessions());
+        let mut phone = Options::parse_from(["freefall", "--mode", "android"]);
+        phone.loaded_config.record_sessions = Some(true);
+        assert!(!phone.record_sessions());
+        assert!(phone.validate().is_ok());
+        phone.record_sessions = true;
+        assert!(phone.validate().is_err());
+    }
 
     #[test]
     fn task_memory_is_opt_in_and_reset_needs_no_session() -> Result<()> {
@@ -2407,6 +2445,7 @@ argv = ["uname", "-sm"]
             "/tmp/cli-kws",
             "--no-wake-chimes",
             "--no-task-memory",
+            "--no-record-sessions",
             #[cfg(any(target_os = "linux", windows))]
             "--system-audio",
         ];
@@ -2427,6 +2466,7 @@ argv = ["uname", "-sm"]
             monitors: Some(Monitors::Focused),
             typewriter: Some(true),
             task_memory: Some(true),
+            record_sessions: Some(true),
             windows_input_grace_ms: Some(2500),
             hyprland_bindings: Some(true),
             portal_input: Some(PortalInputMode::Dbus),
@@ -2486,6 +2526,7 @@ argv = ["uname", "-sm"]
         assert_eq!(opts.monitors(), Monitors::All);
         assert!(!opts.typewriter_enabled());
         assert!(!opts.task_memory_enabled());
+        assert!(!opts.record_sessions());
         assert!(!opts.share_hyprland_bindings());
         assert_eq!(opts.portal_input(), PortalInputMode::Eis);
         assert!(opts.auto_connect());
@@ -2515,6 +2556,7 @@ argv = ["uname", "-sm"]
         assert_eq!(plain.monitors(), Monitors::Focused);
         assert!(plain.typewriter_enabled());
         assert!(plain.task_memory_enabled());
+        assert!(plain.record_sessions());
         assert_eq!(plain.bar_theme(), BarTheme::Dark);
         assert_eq!(plain.bar_corner_radius(), 8);
         assert!(!plain.mic());

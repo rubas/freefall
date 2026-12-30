@@ -24,6 +24,7 @@ use crate::config::PlannerMode;
 use crate::options::ydotool_socket;
 use crate::options::{Mode, Options, chrome, executable};
 use crate::platform;
+use crate::recording::Recording;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Screen {
@@ -1169,7 +1170,10 @@ pub async fn probe_for(accounts: &auth::Accounts) -> Result<()> {
 }
 
 #[derive(Clone, Default)]
-pub struct Trace(Option<Arc<Mutex<File>>>);
+pub struct Trace {
+    file: Option<Arc<Mutex<File>>>,
+    pub(crate) recording: Recording,
+}
 
 impl Trace {
     pub fn open(path: Option<&Path>) -> Result<Self> {
@@ -1183,15 +1187,30 @@ impl Trace {
         let file = open
             .open(path)
             .with_context(|| format!("Opening trace {}", path.display()))?;
-        Ok(Self(Some(Arc::new(Mutex::new(file)))))
+        Ok(Self {
+            file: Some(Arc::new(Mutex::new(file))),
+            ..Default::default()
+        })
+    }
+
+    /// The same trace with a recording of one session, if the options ask for it.
+    pub(crate) fn recorded(
+        mut self,
+        opts: &Options,
+        screen: Screen,
+        observer: Option<tokio::sync::mpsc::UnboundedSender<crate::session::SessionEvent>>,
+    ) -> Self {
+        self.recording = Recording::start(opts, screen, observer);
+        self
     }
 
     pub fn record(&self, direction: &str, event: &Value) {
-        let Some(file) = &self.0 else { return };
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs_f64();
+        self.recording.event(ts, direction, event);
+        let Some(file) = &self.file else { return };
         let entry = json!({"ts":ts,"dir":direction,"event":event});
         if let Err(e) = writeln!(file.lock().unwrap(), "{entry}") {
             eprintln!("[TRACE] {e}");
@@ -1308,6 +1327,7 @@ pub(crate) async fn signal_with_planner(
     memory: Option<crate::task_memory::Link>,
 ) -> Result<(StatusCode, String)> {
     let creds = auth::resolve_for(&opts.accounts).await?;
+    trace.recording.redact(&creds);
     let http = creds.client()?;
     let mut session = screen.prepare_session(opts, capture).await?;
     if opts.task_memory_enabled() {

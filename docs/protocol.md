@@ -182,7 +182,7 @@ freefall logs failure details locally. The service rejected unsupported result f
 
 The video size can change during a session. Skydive then reports coordinates in pixels of the latest frame, not the size declared at the start.
 
-`input_video_capture_ntp_ms` comes from the client's own RTP timestamps. Android WebRTC reads the wall clock once per process, at the first `setRemoteDescription`, and then follows a clock that stops during sleep. Compare capture times with that clock, never with the current wall clock.
+`input_video_capture_ntp_ms` comes from the client's own RTP timestamps. It is 0 when Skydive doesn't name a frame, which happened for all commands in one sandbox session and for some in another. Android WebRTC reads the wall clock once per process, at the first `setRemoteDescription`, and then follows a clock that stops during sleep. Compare capture times with that clock, never with the current wall clock.
 
 The command loop waits for a fresh frame before allowing input and exits on repeated capture failure.
 

@@ -1,4 +1,6 @@
 //! Opus transport. Silence is the default. Capture, playback and recording are opt-in.
+#[path = "recording.rs"]
+mod recording;
 #[path = "../../audio_recovery.rs"]
 mod recovery;
 
@@ -38,6 +40,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use webrtc::data_channel::DataChannel;
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 #[cfg(any(target_os = "linux", windows, test))]
@@ -66,10 +69,15 @@ pub struct Options {
     pub output: Option<PathBuf>,
     pub mic_device: Option<String>,
     pub speaker_device: Option<String>,
+    /// Folder for a recording of the audio that is sent.
+    pub record: Option<PathBuf>,
 }
 
 #[derive(Default)]
 pub struct Stats {
+    record: Option<PathBuf>,
+    /// Audio files that are still being written.
+    recordings: TaskTracker,
     #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     report_voice: bool,
     sent: AtomicU64,
@@ -1215,7 +1223,10 @@ mod wasapi {
 }
 
 #[cfg(not(windows))]
-struct PulseCapture(tokio::sync::broadcast::Receiver<Result<[i16; FRAME], String>>);
+struct PulseCapture(
+    tokio::sync::broadcast::Receiver<Result<[i16; FRAME], String>>,
+    recording::Holes,
+);
 
 #[cfg(not(windows))]
 impl PulseCapture {
@@ -1383,7 +1394,7 @@ impl PulseCapture {
                 }
             }
         });
-        Ok(Self(rx))
+        Ok(Self(rx, recording::Holes::default()))
     }
 
     fn frame(&mut self) -> Result<[i16; FRAME]> {
@@ -1391,9 +1402,15 @@ impl PulseCapture {
         loop {
             match self.0.try_recv() {
                 Ok(frame) => return frame.map_err(anyhow::Error::msg),
-                Err(TryRecvError::Lagged(_)) => continue,
+                Err(TryRecvError::Lagged(frames)) => {
+                    self.1.skipped += frames;
+                    continue;
+                }
                 // A suspended output monitor or a stream in reconnect backoff emits silence.
-                Err(TryRecvError::Empty) => return Ok([0; FRAME]),
+                Err(TryRecvError::Empty) => {
+                    self.1.missing += 1;
+                    return Ok([0; FRAME]);
+                }
                 Err(TryRecvError::Closed) => bail!("Audio capture reader stopped"),
             }
         }
@@ -1478,6 +1495,12 @@ impl MicPriority {
     fn select(&mut self, mic: [i16; FRAME], desktop: [i16; FRAME], report: bool) -> [i16; FRAME] {
         let speech = self.voice.detect(&mic, report);
         self.route(speech, mic, desktop)
+    }
+
+    /// The microphone audio that the next `select` can send.
+    fn upcoming(&self) -> [i16; FRAME] {
+        let due = self.preroll.len() == Self::PREROLL_FRAMES;
+        if due { self.preroll[0] } else { [0; FRAME] }
     }
 
     fn route(&mut self, speech: bool, mic: [i16; FRAME], desktop: [i16; FRAME]) -> [i16; FRAME] {
@@ -1656,6 +1679,10 @@ impl Source {
         #[cfg(any(target_os = "linux", windows))]
         let mut voice =
             (matches!(self, Self::Mic) && stats.report_voice).then(Box::<SpeechDetector>::default);
+        let mut tap = stats
+            .record
+            .as_deref()
+            .and_then(|dir| recording::Tap::open(dir, &self, stats.recordings.token()));
         loop {
             tokio::select! {
                 biased;
@@ -1663,6 +1690,8 @@ impl Source {
                 _ = clock.tick() => {}
             }
             let muted = mic_source && mic_muted.load(Relaxed);
+            // The microphone audio of this packet, even if desktop audio replaces it.
+            let mut spoken = None;
             match &mut self {
                 Self::Wav(file) => {
                     pcm.fill(0);
@@ -1688,6 +1717,7 @@ impl Source {
                     }
                     #[cfg(any(target_os = "linux", windows))]
                     if let Some((monitor, selector)) = &mut priority {
+                        spoken = Some(selector.upcoming());
                         pcm = selector.select(pcm, monitor.frame()?, stats.report_voice && !muted);
                     } else if let Some(voice) = &mut voice {
                         voice.detect(&pcm, !muted);
@@ -1698,7 +1728,14 @@ impl Source {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
-                res = track.write(data, PERIOD) => res?,
+                res = track.write(data.clone(), PERIOD) => res?,
+            }
+            if let Some(tap) = &mut tap {
+                #[cfg(not(windows))]
+                let holes = input.as_ref().map(|capture| capture.1).unwrap_or_default();
+                #[cfg(windows)]
+                let holes = recording::Holes::default();
+                tap.sent(spoken.unwrap_or(pcm), data, holes);
             }
             stats.outgoing_peak.fetch_max(peak(&pcm), Relaxed);
             let count = stats.sent.fetch_add(1, Relaxed) + 1;
@@ -2009,6 +2046,7 @@ impl Audio {
             sink: Arc::new(Mutex::new(Sink::open(options, cancel.clone())?)),
             stats: Arc::new(Stats {
                 report_voice: options.report_voice,
+                record: options.record.clone(),
                 ..Default::default()
             }),
             mic_muted: Arc::default(),
@@ -2145,6 +2183,8 @@ impl Audio {
     pub async fn finish(&mut self) -> Result<()> {
         self.cancel.cancel();
         self.tx.shutdown().await;
+        self.stats.recordings.close();
+        let _ = time::timeout(recording::FINISH, self.stats.recordings.wait()).await;
         self.sink.lock().await.finish().await?;
         send(self.stats.snapshot(true));
         Ok(())
@@ -2545,8 +2585,10 @@ while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
         }
         let mic = [-456; FRAME];
         for _ in 0..MicPriority::PREROLL_FRAMES {
+            assert_eq!(selector.upcoming(), [0; FRAME]);
             assert_eq!(selector.route(false, mic, desktop), desktop);
         }
+        assert_eq!(selector.upcoming(), mic);
         assert_eq!(selector.route(true, mic, desktop), mic);
         for _ in 0..10 {
             assert_eq!(selector.route(false, mic, desktop), mic);

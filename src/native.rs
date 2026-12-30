@@ -110,6 +110,9 @@ async fn read(
 ) -> Result<()> {
     while let Some(line) = reader.next_line().await? {
         let event: Value = serde_json::from_str(&line)?;
+        if incoming.recording.worker_event(&event) {
+            continue;
+        }
         // EOF can win the session's select before a queued fatal event is read.
         if event["kind"] == "fatal" {
             bail!("{}", event["message"].as_str().unwrap_or("Media error"));
@@ -147,6 +150,9 @@ async fn handshake(
     if let Some(speaker_device) = opts.speaker_device() {
         config["speaker_device"] = json!(speaker_device);
     }
+    if let Some(dir) = trace.recording.dir() {
+        config["record"] = json!(dir);
+    }
     if let Some(proxy) = opts.rtc_http_proxy()? {
         config["http_proxy"] = json!(proxy.to_string());
         ice.lock().unwrap().set_http_proxy();
@@ -183,6 +189,7 @@ async fn drain(worker: &mut Worker, trace: &Trace) -> Result<()> {
     drop(worker.writer.take());
     while let Some(line) = worker.reader.next_line().await? {
         let event: Value = serde_json::from_str(&line)?;
+        trace.recording.worker_event(&event);
         if event["kind"] == "stats" {
             session::stats(trace, &event);
         }
@@ -208,6 +215,7 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
     crate::auth::ensure_cli_auth(&opts.accounts, interactive_tty).await?;
     let deadline = tokio::time::Instant::now() + limit;
     let mut worker = Worker::start("freefall-rtc", [])?;
+    let trace = trace.recorded(opts, backend.screen, None);
     let ice = Arc::new(Mutex::new(IceTracker::default()));
     let (session, events, peer) = session::pair(opts, &trace, &backend.capture);
     let session = session.with_ice_tracker(Arc::clone(&ice));
@@ -275,6 +283,7 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
     if *ready.borrow() {
         session::clear_speech(opts.transport());
     }
+    trace.recording.finish(&result).await;
     if let Err(e) = &result
         && reset.is_err()
     {
@@ -356,6 +365,7 @@ pub async fn run_controlled(
         }
     };
 
+    let trace = trace.recorded(opts, backend.screen, Some(observer.clone()));
     let ice = Arc::new(Mutex::new(IceTracker::default()));
     let (session, events, peer) = session::pair(opts, &trace, &backend.capture);
     let session = session
@@ -442,6 +452,7 @@ pub async fn run_controlled(
         session::clear_speech(opts.transport());
     }
 
+    trace.recording.finish(&result).await;
     if let Err(e) = &result {
         let _ = observer.send(SessionEvent::Log(format!("Session error: {e:#}")));
     }

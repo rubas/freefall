@@ -465,6 +465,21 @@ threshold = 0.25
 chimes = true
 ```
 
+### Session recording
+
+Record desktop and sandbox sessions, not phones or TVs, to debug slow or odd runs. It's off by default. Set `record_sessions = true` in `config.toml`. `--record-sessions` and `--no-record-sessions` override one run.
+
+```sh
+freefall --sessions
+freefall --review latest
+```
+
+`--sessions` lists recordings. `--review` with `latest` or an ID summarizes timings and failures, then prints a timeline.
+
+Each session folder in `$XDG_STATE_HOME/freefall/sessions`, usually `~/.local/state/freefall/sessions`, holds `settings.json`, `mic.ogg` with the microphone audio sent to Skydive, `system-audio.ogg` if shared and `events.jsonl` with timestamped events including typed text and replies. `frames/` has screenshots from around each action, plus one every few seconds if the screen changed. The Chrome transport lacks audio and sent-frame timing.
+
+Recordings stay local, readable only by your account. Starting another deletes any older than 14 days. Freefall omits tokens and account IDs, but keeps screenshots, speech and typed text, so check before sharing.
+
 ### Hands-free wake word (`--wake-word`)
 
 Pure-Rust offline keyword spotter (streaming Zipformer KWS via `tract-onnx`, no C++ runtime):

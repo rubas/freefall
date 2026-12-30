@@ -1079,6 +1079,7 @@ impl SettingsEditor {
             overlay: merge_setting(base.overlay, self.overlay, true),
             typewriter: self.typewriter,
             task_memory: merge_setting(base.task_memory, self.task_memory, false),
+            record_sessions: base.record_sessions,
             windows_input_grace_ms: merge_setting(
                 base.windows_input_grace_ms,
                 self.windows_input_grace_ms,

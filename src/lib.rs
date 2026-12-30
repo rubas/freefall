@@ -37,6 +37,7 @@ mod platform;
 mod process;
 pub mod protocol;
 mod readback;
+pub mod recording;
 mod renderer;
 mod sandbox;
 pub mod session;

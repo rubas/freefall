@@ -78,6 +78,12 @@ fn run(mut opts: Options) -> Result<()> {
     if opts.list_displays {
         return freefall::backend::list_windows_displays();
     }
+    if opts.sessions {
+        return freefall::recording::list();
+    }
+    if let Some(id) = &opts.review {
+        return freefall::recording::review(id);
+    }
     opts.load_session_config()?;
     opts.validate()?;
     if !(opts.demo

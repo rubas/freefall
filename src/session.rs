@@ -28,6 +28,7 @@ use crate::{
     options::{Options, Transport},
     protocol::{self, Screen, Trace},
     readback::Readback,
+    recording::{Recording, Shot},
     renderer::{Renderer, StatusKind},
 };
 
@@ -402,6 +403,7 @@ pub struct Delivery {
     freshness: Arc<Freshness>,
     completed: oneshot::Sender<bool>,
     sample: Option<planner::Sample>,
+    shot: Option<Shot>,
 }
 
 impl Delivery {
@@ -413,6 +415,9 @@ impl Delivery {
         let mut delivered = false;
         if current() {
             send.await?;
+            if let Some(shot) = self.shot {
+                shot.written();
+            }
             if current() {
                 self.freshness.record_delivery(self.epoch);
                 delivered = true;
@@ -458,6 +463,7 @@ pub struct StampedPacket {
 }
 
 pub struct Incoming {
+    pub(crate) recording: Recording,
     send: mpsc::Sender<StampedPacket>,
     actions: watch::Receiver<ActionState>,
     freshness: Arc<Freshness>,
@@ -580,6 +586,7 @@ pub fn pair<'a>(
         events,
         Peer {
             incoming: Incoming {
+                recording: trace.recording.clone(),
                 send,
                 freshness,
                 actions: action_rx,
@@ -639,7 +646,7 @@ pub(crate) fn suppressed_chrome_bar_log(message: &str) -> bool {
     .any(|prefix| message.starts_with(*prefix))
 }
 
-fn marker_text(value: &str) -> String {
+pub(crate) fn marker_text(value: &str) -> String {
     value.replace(
         |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
         " ",
@@ -811,7 +818,9 @@ impl Session<'_> {
             let target = capture.wait_target().await?;
             let epoch = target.epoch();
             let revision = banner.revision();
+            let began = Instant::now();
             let frame = capture.frame_target(&target, revision, encoding).await;
+            let shot = self.trace.recording.captured(began, &frame);
             if !self.freshness.is_current(epoch) {
                 continue;
             }
@@ -876,6 +885,7 @@ impl Session<'_> {
                     freshness: self.freshness.clone(),
                     completed,
                     sample,
+                    shot,
                 },
             ));
             // Dropping an obsolete or failed packet also frees the producer.
@@ -1539,6 +1549,9 @@ impl Session<'_> {
                         let drawing = ink::is_drawing(kind);
                         let is_wait = matches!(kind, "computer.wait" | "computer.sleep");
                         let began = Instant::now();
+                        self.trace
+                            .recording
+                            .command_begin(id, kind, seq, arrived.elapsed());
                         let result = if (held || superseded) && !always_allowed && !is_wait {
                             Err(anyhow!("Waiting for an accepted planner directive"))
                         } else if batch_denied && !always_allowed {
@@ -1613,6 +1626,9 @@ impl Session<'_> {
                         if working {
                             self.set_working(false);
                         }
+                        self.trace
+                            .recording
+                            .command_end(id, began, result.as_ref().err());
                         results.push(protocol::result(id, self.start, result.is_ok()));
                         if !is_wait || result.is_err() {
                             self.debug(format_args!(
@@ -2029,6 +2045,7 @@ impl Session<'_> {
                 freshness: self.freshness.clone(),
                 completed,
                 sample: None,
+                shot: None,
             },
             wait,
         )
@@ -2826,6 +2843,7 @@ mod tests {
                     revision: session.freshness.capture.banner_revision(),
                     completed,
                     sample: None,
+                    shot: None,
                     freshness: session.freshness.clone(),
                 },
                 wait,
