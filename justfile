@@ -30,6 +30,26 @@ build-windows:
 build-native:
     cargo build --release --locked --bins
 
+# Cross-build for ARM Linux with Docker, into target/arm64
+build-arm64:
+    docker build -t freefall-arm64 packaging/arm64
+    docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/src" freefall-arm64
+
+# Build for ARM Linux and install it on a host over ssh, as ~/.local/opt/freefall
+install-arm64 host: build-arm64
+    #!/usr/bin/env bash
+    set -euo pipefail
+    build="freefall-builds/$(git describe --always --dirty)-$(date +%s)"
+    ssh {{host}} "mkdir -p ~/.local/opt/$build"
+    scp -q target/arm64/target/aarch64-unknown-linux-gnu/release/{freefall,freefall-rtc,freefall-wayland} "{{host}}:.local/opt/$build/"
+    ssh {{host}} "set -e; cd ~/.local/opt; $build/freefall --version
+      if [ -L freefall ]; then ln -sfn \"\$(readlink freefall)\" freefall.old; fi
+      ln -sfn $build freefall"
+
+# Return a host to the build before the last install-arm64
+rollback-arm64 host:
+    ssh {{host}} 'cd ~/.local/opt && old="$(readlink freefall.old)" && ln -sfn "$old" freefall && freefall/freefall --version'
+
 # Verify apps, typing and ink on a private Wayland display, without signaling
 test-headless *args: build-native
     cargo build --release --locked --example replay --example headless
