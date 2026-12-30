@@ -13940,7 +13940,7 @@ mod tests {
     fn update_state_machine_handles_availability_dismiss_session_guard_and_tray() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let config_path = dir.path().join("config.toml");
-        std::fs::write(&config_path, "")?;
+        std::fs::write(&config_path, "auto_update = true\n")?;
         let mut opts = Options::parse_from([
             "freefall",
             "--bar",
