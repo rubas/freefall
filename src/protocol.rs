@@ -182,7 +182,7 @@ impl Screen {
                     context.push_str(" The user sees drawings over a live view of the TV on their computer, not on the TV itself.");
                 }
             }
-            if x11_replies {
+            if x11_replies || opts.no_reply_overlay {
                 context.push_str(" For diagram labels and callouts, start the text1 text with '@label ' and supply a point at the target. Draw each box as a closed pen stroke first, then place its short label inside. Omit the prefix for ordinary floating replies.");
             }
             let toasts = opts.mode == Mode::Webos && opts.webos_toasts_enabled();
@@ -1562,7 +1562,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn label_hint_requires_x11_replies_and_ink() {
+    fn label_hint_requires_separate_replies_and_ink() {
         let mut opts = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
         let mut screen = Screen {
             width: 1280,
@@ -1580,6 +1580,12 @@ mod tests {
         assert!(hint(screen, &opts));
         screen.ink = false;
         assert!(!hint(screen, &opts));
+
+        screen.ink = true;
+        opts = Options::parse_from(["freefall", "--mode", "linux", "--interactive"]);
+        assert!(!hint(screen, &opts));
+        opts.no_reply_overlay = true;
+        assert!(hint(screen, &opts));
     }
 
     #[test]

@@ -653,20 +653,16 @@ pub(crate) fn marker_text(value: &str) -> String {
     )
 }
 
-fn plain_reply_text(cmd: &Value) -> Option<&str> {
-    if !ink::is_reply(cmd) {
-        return None;
-    }
-    let text = cmd["text"].as_str()?;
-    let trimmed = text.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with("@label ")
-        || text.contains('\0')
-        || text.len() > 65536
-    {
-        return None;
-    }
-    Some(text)
+/// Whether a command is an ordinary written reply, not a label at a place on the screen.
+fn is_plain_reply(cmd: &Value) -> bool {
+    ink::is_reply(cmd)
+        && cmd["text"].as_str().is_some_and(|text| {
+            let trimmed = text.trim();
+            !trimmed.is_empty()
+                && !trimmed.starts_with("@label ")
+                && !text.contains('\0')
+                && text.len() <= 65536
+        })
 }
 
 pub(crate) fn clear_speech(transport: Transport) {
@@ -1500,10 +1496,9 @@ impl Session<'_> {
                             backend.release_inputs().await?;
                         }
                         let reply = ink::is_reply(cmd);
-                        let plain_reply = plain_reply_text(cmd).is_some();
-                        let planner_reply = self.planner.is_some() && plain_reply;
-                        let undrawn_reply =
-                            planner_reply || self.opts.no_reply_overlay && plain_reply;
+                        let undrawn_reply = (self.planner.is_some() || self.opts.no_reply_overlay)
+                            && is_plain_reply(cmd);
+                        let planner_reply = self.planner.is_some() && undrawn_reply;
                         let speech = if ink::is_drawing(kind) && !planner_reply {
                             Some(self.speech.lock().await)
                         } else {
@@ -1652,7 +1647,7 @@ impl Session<'_> {
                                     || (self.opts.bar && backend.capture.is_x11());
                                 cmd["text"].as_str().map(|text| {
                                     if strip_x11 {
-                                        ink::x11_caption_text(text)
+                                        ink::caption_text(text)
                                     } else {
                                         text
                                     }
@@ -2410,9 +2405,9 @@ mod tests {
 
     #[tokio::test]
     async fn no_reply_overlay_accepts_replies_without_drawing_them() -> Result<()> {
-        for (args, reply) in [
-            (&["--interactive"][..], "failed"),
-            (&["--interactive", "--no-reply-overlay"], "succeeded"),
+        for (args, accepted) in [
+            (&["--interactive"][..], false),
+            (&["--interactive", "--no-reply-overlay"], true),
         ] {
             let opts = Options::parse_from([&["freefall"], args].concat());
             let trace = Trace::default();
@@ -2437,17 +2432,10 @@ mod tests {
             .await?;
             drop(tx);
             session.commands(&mut backend, rx, false).await?;
-            let mut statuses = Vec::new();
-            while let Ok(packet) = peer.outgoing.try_recv() {
-                if let Packet::Json(msg) = packet
-                    && let Some(results) = msg["event"]["results"].as_array()
-                {
-                    for result in results {
-                        statuses.push(result["status"].as_str().unwrap().to_owned());
-                    }
-                }
-            }
-            assert_eq!(statuses, [reply, "failed", "failed"], "{args:?}");
+            check_results(
+                &next_acknowledgment(&mut peer).await?,
+                &[("reply", accepted), ("label", false), ("pen", false)],
+            );
         }
         Ok(())
     }
