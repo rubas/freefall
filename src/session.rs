@@ -653,7 +653,7 @@ pub(crate) fn marker_text(value: &str) -> String {
     )
 }
 
-fn planner_reply_text(cmd: &Value) -> Option<&str> {
+fn plain_reply_text(cmd: &Value) -> Option<&str> {
     if !ink::is_reply(cmd) {
         return None;
     }
@@ -1500,8 +1500,10 @@ impl Session<'_> {
                             backend.release_inputs().await?;
                         }
                         let reply = ink::is_reply(cmd);
-                        let planner_reply =
-                            self.planner.is_some() && planner_reply_text(cmd).is_some();
+                        let plain_reply = plain_reply_text(cmd).is_some();
+                        let planner_reply = self.planner.is_some() && plain_reply;
+                        let undrawn_reply =
+                            planner_reply || self.opts.no_reply_overlay && plain_reply;
                         let speech = if ink::is_drawing(kind) && !planner_reply {
                             Some(self.speech.lock().await)
                         } else {
@@ -1594,7 +1596,7 @@ impl Session<'_> {
                             }
                             res
                         } else if authorized.is_ok() || always_allowed {
-                            if planner_reply {
+                            if undrawn_reply {
                                 Ok(false)
                             } else if self.takeover.is_some() && is_wait {
                                 tokio::select! {
@@ -2402,6 +2404,50 @@ mod tests {
                 assert!(!backend.has_holds(), "{args:?} left input held");
             }
             assert_eq!(acknowledged, expected, "{args:?} after {first}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_reply_overlay_accepts_replies_without_drawing_them() -> Result<()> {
+        for (args, reply) in [
+            (&["--interactive"][..], "failed"),
+            (&["--interactive", "--no-reply-overlay"], "succeeded"),
+        ] {
+            let opts = Options::parse_from([&["freefall"], args].concat());
+            let trace = Trace::default();
+            let mut backend = Backend::open(&opts).await?;
+            // Without a renderer, everything that is drawn fails.
+            backend.renderer = None;
+            let (session, _, mut peer) = pair(&opts, &trace, &backend.capture);
+            session.freshness.record_delivery(0);
+            let (tx, rx) = mpsc::channel(1);
+            tx.send(Command::RemoteBatch {
+                received: Instant::now(),
+                actions: ActionState::default(),
+                directive: None,
+                seq: 1,
+                ingress: Some(0),
+                event: json!({"type":"computer.commands","updates":[
+                    {"op":"ready","command_id":"reply","command":{"type":"computer.ink","tool":"text1","points":[[64,32]],"text":"Here it is"}},
+                    {"op":"ready","command_id":"label","command":{"type":"computer.ink","tool":"text1","points":[[64,32]],"text":"@label Save"}},
+                    {"op":"ready","command_id":"pen","command":{"type":"computer.ink","tool":"pen","points":[[300,300],[360,300]]}}
+                ]}),
+            })
+            .await?;
+            drop(tx);
+            session.commands(&mut backend, rx, false).await?;
+            let mut statuses = Vec::new();
+            while let Ok(packet) = peer.outgoing.try_recv() {
+                if let Packet::Json(msg) = packet
+                    && let Some(results) = msg["event"]["results"].as_array()
+                {
+                    for result in results {
+                        statuses.push(result["status"].as_str().unwrap().to_owned());
+                    }
+                }
+            }
+            assert_eq!(statuses, [reply, "failed", "failed"], "{args:?}");
         }
         Ok(())
     }
