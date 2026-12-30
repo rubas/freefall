@@ -646,7 +646,7 @@ pub(crate) fn suppressed_chrome_bar_log(message: &str) -> bool {
     .any(|prefix| message.starts_with(*prefix))
 }
 
-fn marker_text(value: &str) -> String {
+pub(crate) fn marker_text(value: &str) -> String {
     value.replace(
         |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
         " ",

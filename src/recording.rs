@@ -8,6 +8,7 @@
 //! - `events.jsonl`: `{"ts","dir","event"}` lines as in `--trace`, plus the timings below
 //! - `frames/<number>.jpg`: what Skydive saw around its commands, and a slow steady sample
 //! - `mic.ogg`, `system-audio.ogg`: the Opus packets that were sent, written by `freefall-rtc`
+//! - `stopped.txt`: why the events stopped early, if they did
 use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
@@ -28,7 +29,7 @@ use tokio::sync::{mpsc::UnboundedSender, oneshot};
 use crate::{
     auth::Credentials,
     frame::VideoFrame,
-    options::{Mode, Options},
+    options::{Mode, Options, Transport},
     protocol::Screen,
     session::SessionEvent,
 };
@@ -134,15 +135,17 @@ impl Recording {
         };
         let started = SystemTime::now();
         let opened = sessions_dir().and_then(|sessions| {
+            // First, because old recordings may have filled the disk.
+            prune(&sessions, started);
             let dir = create_folder(&sessions, started)?;
             write_settings(&dir, opts, screen, started)?;
             let events = create_file(&dir.join("events.jsonl"))?;
-            Ok((sessions, dir, events))
+            Ok((dir, events))
         });
         match opened {
-            Ok((sessions, dir, events)) => {
+            Ok((dir, events)) => {
                 println!("[RECORDING] Saving this session to {}", dir.display());
-                Self::launch(dir, events, notice, move || prune(&sessions, started))
+                Self::launch(dir, events, notice, opts.transport() == Transport::Rust)
             }
             Err(e) => {
                 notice.tell(&format!("Can't record this session: {e:#}"));
@@ -151,12 +154,8 @@ impl Recording {
         }
     }
 
-    fn launch(
-        dir: PathBuf,
-        events: File,
-        notice: Notice,
-        prepare: impl FnOnce() + Send + 'static,
-    ) -> Self {
+    /// `confirms` says that the transport reports when each frame went out.
+    fn launch(dir: PathBuf, events: File, notice: Notice, confirms: bool) -> Self {
         let (queue, entries) = mpsc::sync_channel(QUEUED_ENTRIES);
         let backlog = Arc::new(Backlog::default());
         let notice = Arc::new(notice);
@@ -164,18 +163,20 @@ impl Recording {
             dir: dir.clone(),
             events,
             backlog: Arc::clone(&backlog),
+            confirms,
             recent: VecDeque::new(),
             last_image: None,
-            acted: false,
+            acting: Vec::new(),
             settling: None,
         };
         let problem = Arc::clone(&notice);
         let spawned = std::thread::Builder::new()
             .name("recording".into())
             .spawn(move || {
-                prepare();
                 // Returning closes the queue, which turns every later call into a no-op.
                 if let Err(e) = writer.run(&entries) {
+                    let _ = create_file(&writer.dir.join("stopped.txt"))
+                        .and_then(|mut file| Ok(write!(file, "{e:#}")?));
                     problem.tell(&format!("Recording stopped: {e:#}"));
                 }
             });
@@ -210,6 +211,11 @@ impl Recording {
     }
 
     pub(crate) fn event(&self, ts: f64, dir: &str, event: &Value) {
+        // Chrome logs a cut-off copy of each event, in which account IDs can't be found.
+        let message = event["message"].as_str().unwrap_or_default();
+        if dir == "ui" && message.starts_with("[SKYDIVE] ") {
+            return;
+        }
         if let Some(shared) = &self.0 {
             shared.add(Entry::Event {
                 ts,
@@ -225,9 +231,11 @@ impl Recording {
         let kind = event["kind"].as_str().unwrap_or_default();
         match kind {
             "ice_state" => self.event(unix_now(), "ice", &json!({"state": event["state"]})),
-            "recording_failed" => shared
-                .notice
-                .tell(event["message"].as_str().unwrap_or("Audio is not recorded")),
+            "recording_failed" => {
+                let message = event["message"].as_str().unwrap_or("Audio is not recorded");
+                shared.notice.tell(message);
+                self.event(unix_now(), "audio_stopped", &json!({"error": message}));
+            }
             "frame_sent" | "speech" | "audio_gap" => {
                 let ts = event["at"].as_f64().unwrap_or_else(unix_now);
                 self.event(ts, kind, event);
@@ -371,8 +379,8 @@ impl Drop for Shot {
 
 /// Consecutive frames with the same content.
 struct Recent {
-    /// Number and sending time of each frame.
-    sent: Vec<(u64, f64)>,
+    /// Number of each frame, and when it went out if it did.
+    sent: Vec<(u64, Option<f64>)>,
     pixels: VideoFrame,
     file: Option<String>,
 }
@@ -381,12 +389,13 @@ struct Writer {
     dir: PathBuf,
     events: File,
     backlog: Arc<Backlog>,
+    confirms: bool,
     recent: VecDeque<Recent>,
     last_image: Option<f64>,
-    /// The latest batch did more than wait.
-    acted: bool,
-    /// When Skydive got the results of a batch whose effect isn't saved yet.
-    settling: Option<f64>,
+    /// The last action of each batch that is still running.
+    acting: Vec<String>,
+    /// When an action ended whose effect isn't saved yet, and its ID.
+    settling: Option<(f64, String)>,
 }
 
 impl Writer {
@@ -407,7 +416,8 @@ impl Writer {
                     if let Some(newest) = self.recent.len().checked_sub(1)
                         && self.recent[newest].file.is_none()
                     {
-                        self.save(unix_now(), newest, None, "end")?;
+                        let number = self.recent[newest].sent.last().map_or(0, |sent| sent.0);
+                        self.save(unix_now(), newest, number, "end", None)?;
                     }
                     let _ = done.send(());
                 }
@@ -454,7 +464,7 @@ impl Writer {
             .is_some_and(|recent| recent.pixels.same_content(&pixels));
         timing["unchanged"] = json!(same);
         self.write(ts, "frame", &timing)?;
-        let sent = (number, unix_now());
+        let sent = (number, (!self.confirms).then(unix_now));
         if same {
             self.recent.back_mut().unwrap().sent.push(sent);
         } else {
@@ -470,13 +480,12 @@ impl Writer {
             }
         }
         let newest = self.recent.len() - 1;
-        if self.settling.is_some_and(|at| ts >= at + SETTLE_SECONDS) {
-            self.settling = None;
-            self.save(ts, newest, Some(number), "after")?;
+        if let Some((_, id)) = self.settling.take_if(|(at, _)| ts >= *at + SETTLE_SECONDS) {
+            self.save(ts, newest, number, "after", Some(id))?;
         } else if self.recent[newest].file.is_none()
             && self.last_image.is_none_or(|at| ts >= at + SAMPLE_SECONDS)
         {
-            self.save(ts, newest, Some(number), "sample")?;
+            self.save(ts, newest, number, "sample", None)?;
         }
         Ok(())
     }
@@ -491,7 +500,7 @@ impl Writer {
                     .flat_map(|recent| recent.sent.iter_mut().rev())
                     .find(|(number, _)| event["frame"] == *number);
                 if let Some((_, at)) = sent {
-                    *at = ts;
+                    *at = Some(ts);
                 }
             }
             ("in", Some("computer.commands")) => {
@@ -502,16 +511,17 @@ impl Writer {
                 }) else {
                     return Ok(());
                 };
-                self.acted = true;
+                self.acting
+                    .extend(update["command_id"].as_str().map(str::to_owned));
                 // The service doesn't always say which frame it used.
                 let Some(at) = seen_at(update) else {
-                    let Some(newest) = self.recent.len().checked_sub(1) else {
+                    let Some((index, number, _)) = self.sent().next_back() else {
                         return Ok(());
                     };
-                    return self.save(ts, newest, None, "latest");
+                    return self.save(ts, index, number, "latest", None);
                 };
                 match self.nearest(at) {
-                    Some((index, number)) => self.save(ts, index, Some(number), "before")?,
+                    Some((index, number)) => self.save(ts, index, number, "before", None)?,
                     None => self.write(
                         ts,
                         "image",
@@ -519,33 +529,48 @@ impl Writer {
                     )?,
                 }
             }
-            ("out", Some("computer.command.results")) if self.acted => {
-                self.acted = false;
-                self.settling = Some(ts);
+            ("command_end", _) => {
+                if let Some(index) = self
+                    .acting
+                    .iter()
+                    .position(|id| event["command_id"] == **id)
+                {
+                    self.settling = self.acting.drain(..=index).next_back().map(|id| (ts, id));
+                }
             }
             _ => {}
         }
         Ok(())
     }
 
+    /// Position, number and time of each frame that went out.
+    fn sent(&self) -> impl DoubleEndedIterator<Item = (usize, u64, f64)> {
+        self.recent.iter().enumerate().flat_map(|(index, recent)| {
+            let sent = recent.sent.iter();
+            sent.filter_map(move |(number, at)| Some((index, *number, (*at)?)))
+        })
+    }
+
     /// The frame sent closest to `at`, unless it has already left the memory.
     fn nearest(&self, at: f64) -> Option<(usize, u64)> {
-        let (_, oldest) = self.recent.front()?.sent.first()?;
+        let (_, _, oldest) = self.sent().next()?;
         if at < oldest - 1.0 {
             return None;
         }
-        self.recent
-            .iter()
-            .enumerate()
-            .flat_map(|(index, recent)| recent.sent.iter().map(move |sent| (index, sent)))
-            .min_by(|(_, (_, a)), (_, (_, b))| (a - at).abs().total_cmp(&(b - at).abs()))
-            .map(|(index, (number, _))| (index, *number))
+        self.sent()
+            .min_by(|(_, _, a), (_, _, b)| (a - at).abs().total_cmp(&(b - at).abs()))
+            .map(|(index, number, _)| (index, number))
     }
 
-    fn save(&mut self, ts: f64, index: usize, number: Option<u64>, why: &str) -> Result<()> {
+    fn save(
+        &mut self,
+        ts: f64,
+        index: usize,
+        number: u64,
+        why: &str,
+        after: Option<String>,
+    ) -> Result<()> {
         let recent = &mut self.recent[index];
-        let newest = recent.sent.last().map_or(0, |(number, _)| *number);
-        let number = number.unwrap_or(newest);
         let file = match &recent.file {
             Some(file) => file.clone(),
             None => {
@@ -568,7 +593,7 @@ impl Writer {
         self.write(
             ts,
             "image",
-            &json!({"why": why, "frame": number, "file": file}),
+            &json!({"why": why, "frame": number, "file": file, "command_id": after}),
         )
     }
 }
@@ -726,7 +751,7 @@ fn write_settings(dir: &Path, opts: &Options, screen: Screen, started: SystemTim
         .context("Writing settings.json")
 }
 
-/// Deletes recordings that are over 14 days old. Other files in the folder stay.
+/// Deletes recordings that are over 14 days old. Anything else in the folder stays.
 fn prune(sessions: &Path, now: SystemTime) {
     let now = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     for entry in fs::read_dir(sessions).into_iter().flatten().flatten() {
@@ -734,7 +759,10 @@ fn prune(sessions: &Path, now: SystemTime) {
             .file_name()
             .to_str()
             .and_then(started_at)
-            .is_some_and(|started| now.saturating_sub(started) > KEEP_SECONDS);
+            .is_some_and(|started| now.saturating_sub(started) > KEEP_SECONDS)
+            && ["settings.json", "events.jsonl"]
+                .iter()
+                .all(|name| entry.path().join(name).is_file());
         if expired && let Err(e) = fs::remove_dir_all(entry.path()) {
             eprintln!("[RECORDING] Can't delete {}: {e}", entry.path().display());
         }

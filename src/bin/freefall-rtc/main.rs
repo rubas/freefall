@@ -385,15 +385,16 @@ async fn run(
                 let duration =
                     (now - previous).clamp(Duration::from_millis(1), Duration::from_millis(250));
                 previous = now;
-                if recorded {
-                    send(json!({
-                        "kind": "frame_sent", "frame": received, "bytes": data.len(),
-                        "encode_ms": (now - encoding).as_micros() as f64 / 1000.0,
-                        "at": SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64(),
-                    }));
-                }
                 if !data.is_empty() {
+                    let bytes = data.len();
                     video.write(data, duration).await?;
+                    if recorded {
+                        send(json!({
+                            "kind": "frame_sent", "frame": received, "bytes": bytes,
+                            "encode_ms": (now - encoding).as_micros() as f64 / 1000.0,
+                            "at": SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64(),
+                        }));
+                    }
                     frames += 1;
                     if frames == 1 || frames.is_multiple_of(50) {
                         log(format!("[RTC] Sent {frames} H.264 frames"));

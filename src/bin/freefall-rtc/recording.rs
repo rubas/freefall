@@ -3,7 +3,6 @@
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -11,11 +10,13 @@ use bytes::Bytes;
 use rtc::media::io::{Writer as _, ogg_writer::OggWriter};
 use rtc::rtp::{self, header::Header};
 use serde_json::{Value, json};
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use super::{FRAME, PERIOD, Source};
 use crate::send;
 
-const FRAME_SECONDS: f64 = 0.02;
+/// How long the end of a session waits for the last audio to be saved.
+pub const FINISH: Duration = Duration::from_secs(1);
 /// Ten seconds of audio.
 const QUEUED_PACKETS: usize = 500;
 /// 60 ms of voice in a row starts speech, and 600 ms without any ends it.
@@ -43,13 +44,12 @@ struct Sent {
 /// Follows one audio source while it is being sent.
 pub struct Tap {
     queue: Option<SyncSender<Sent>>,
-    thread: Option<JoinHandle<()>>,
     previous: Option<Instant>,
 }
 
 impl Tap {
-    /// Returns nothing for silence and when the file can't be created, which is reported.
-    pub fn open(dir: &Path, source: &Source) -> Option<Self> {
+    /// Returns nothing for silence. The thread holds `token` until the file is complete.
+    pub fn open(dir: &Path, source: &Source, token: TaskTrackerToken) -> Option<Self> {
         let (name, speech) = match source {
             Source::Silent => return None,
             #[cfg(any(target_os = "linux", windows))]
@@ -57,27 +57,23 @@ impl Tap {
             _ => ("mic.ogg", true),
         };
         let (queue, packets) = sync_channel(QUEUED_PACKETS);
-        let started = create(&dir.join(name)).and_then(|file| {
-            std::thread::Builder::new()
-                .name("audio-recording".into())
-                .spawn(move || {
-                    if let Err(e) = write(file, &packets, speech, send) {
-                        failed(&e);
-                    }
-                })
-                .context("Starting the audio recording")
-        });
-        match started {
-            Ok(thread) => Some(Self {
-                queue: Some(queue),
-                thread: Some(thread),
-                previous: None,
-            }),
-            Err(e) => {
-                failed(&e);
-                None
-            }
+        let path = dir.join(name);
+        let started = std::thread::Builder::new()
+            .name("audio-recording".into())
+            .spawn(move || {
+                let _token = token;
+                if let Err(e) = create(&path).and_then(|file| write(file, &packets, speech, send)) {
+                    failed(&e);
+                }
+            });
+        if let Err(e) = started {
+            failed(&e.into());
+            return None;
         }
+        Some(Self {
+            queue: Some(queue),
+            previous: None,
+        })
     }
 
     pub fn sent(&mut self, voice: [i16; FRAME], opus: Bytes, holes: Holes) {
@@ -99,15 +95,6 @@ impl Tap {
         if let Err(TrySendError::Full(_)) = queue.try_send(packet) {
             failed(&anyhow::anyhow!("The disk is too slow for the audio"));
             self.queue = None;
-        }
-    }
-}
-
-impl Drop for Tap {
-    fn drop(&mut self) {
-        drop(self.queue.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
         }
     }
 }
@@ -171,21 +158,33 @@ fn write<W: std::io::Write>(
     Ok(())
 }
 
-/// Position in the audio file.
-fn position_ms(frame: u64) -> u64 {
-    frame * 20
+fn length_ms(frames: u64) -> u64 {
+    frames * PERIOD.as_millis() as u64
 }
 
+/// Position in the audio file. Players skip the first 80 ms, as the header says.
+fn position_ms(frame: u64) -> u64 {
+    length_ms(frame).saturating_sub(80)
+}
+
+/// Packets are dated when they are sent, because a stall can put any time between two of them.
 #[derive(Default)]
 struct Speech {
     voiced: u64,
     silent: u64,
     talking: bool,
+    /// Time and number of the first and last packet with voice.
+    first: (f64, u64),
+    last: (f64, u64),
 }
 
 impl Speech {
     fn push(&mut self, voiced: bool, at: f64, frame: u64) -> Option<Value> {
         if voiced {
+            if self.voiced == 0 {
+                self.first = (at, frame);
+            }
+            self.last = (at, frame);
             self.voiced += 1;
             self.silent = 0;
         } else {
@@ -196,12 +195,14 @@ impl Speech {
         }
         if !self.talking && self.voiced >= SPEECH_FRAMES {
             self.talking = true;
-            return Some(event("started", at, frame, SPEECH_FRAMES - 1));
+            let (at, frame) = self.first;
+            return Some(event("started", at, frame));
         }
         if self.talking && self.silent >= PAUSE_FRAMES {
             self.talking = false;
             self.voiced = 0;
-            return Some(event("ended", at, frame, self.silent - 1));
+            let (at, frame) = self.last;
+            return Some(event("ended", at + PERIOD.as_secs_f64(), frame + 1));
         }
         None
     }
@@ -212,13 +213,8 @@ impl Speech {
     }
 }
 
-/// An event that is noticed `ago` frames after it happened.
-fn event(state: &str, at: f64, frame: u64, ago: u64) -> Value {
-    json!({
-        "kind": "speech", "state": state,
-        "at": at - ago as f64 * FRAME_SECONDS,
-        "audio_ms": position_ms(frame - ago),
-    })
+fn event(state: &str, at: f64, frame: u64) -> Value {
+    json!({"kind": "speech", "state": state, "at": at, "audio_ms": position_ms(frame)})
 }
 
 #[derive(Default)]
@@ -242,7 +238,7 @@ impl Gaps {
         }
         if holes.skipped > self.holes.skipped {
             let skipped = holes.skipped - self.holes.skipped;
-            gap(emit, at, frame, position_ms(skipped), "skipped_to_catch_up");
+            gap(emit, at, frame, length_ms(skipped), "skipped_to_catch_up");
         }
         if holes.missing > self.holes.missing {
             let (_, _, frames) = self.silence.get_or_insert((at, frame, 0));
@@ -255,7 +251,7 @@ impl Gaps {
 
     fn close(&mut self, emit: &impl Fn(Value)) {
         if let Some((at, frame, frames)) = self.silence.take() {
-            gap(emit, at, frame, position_ms(frames), "source_silent");
+            gap(emit, at, frame, length_ms(frames), "source_silent");
         }
     }
 }
@@ -279,23 +275,25 @@ mod tests {
     fn speech_is_dated_back_to_when_it_started_and_ended() {
         let mut speech = Speech::default();
         let mut events = Vec::new();
-        // A click, 1 s of voice with a short pause, then silence.
+        // A click, then 1 s of voice with a short pause. Sending stalls for 1 s right after it.
         let voiced =
             |frame: u64| frame == 5 || (50..80).contains(&frame) || (90..100).contains(&frame);
         for frame in 0..200 {
-            events.extend(speech.push(voiced(frame), frame as f64 * FRAME_SECONDS, frame));
+            let stall = if frame >= 100 { 1.0 } else { 0.0 };
+            events.extend(speech.push(voiced(frame), frame as f64 * 0.02 + stall, frame));
         }
         let seen: Vec<_> = events
             .iter()
             .map(|e| {
+                let at = (e["at"].as_f64().unwrap() * 1000.0).round();
                 (
                     e["state"].as_str().unwrap(),
                     e["audio_ms"].as_u64().unwrap(),
+                    at,
                 )
             })
             .collect();
-        assert_eq!(seen, [("started", 1000), ("ended", 2000)]);
-        assert!((events[1]["at"].as_f64().unwrap() - 2.0).abs() < 1e-6);
+        assert_eq!(seen, [("started", 920, 1000.0), ("ended", 1920, 2000.0)]);
         assert!(speech.close(4.0).is_none());
     }
 

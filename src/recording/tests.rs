@@ -14,7 +14,7 @@ const ACCOUNT: &str = "b7c1f0de-account-4711";
 fn open(root: &Path) -> Result<(PathBuf, Recording)> {
     let dir = create_folder(&root.join("sessions"), SystemTime::now())?;
     let events = create_file(&dir.join("events.jsonl"))?;
-    let recording = Recording::launch(dir.clone(), events, Notice::default(), || ());
+    let recording = Recording::launch(dir.clone(), events, Notice::default(), true);
     Ok((dir, recording))
 }
 
@@ -61,6 +61,10 @@ async fn recordings_never_contain_tokens_or_account_ids() -> Result<()> {
             "account_id": "other-account", "user": {"user_id": "user-123", "email": "a@example.com"},
             "note": format!("account {ACCOUNT}")
         }}),
+    );
+    session::log(
+        &trace,
+        "[SKYDIVE] session.created {\"account_id\":\"other-account\",\"us",
     );
     session::log(
         &trace,
@@ -111,25 +115,33 @@ async fn a_batch_keeps_the_frame_it_was_based_on_and_the_result() -> Result<()> 
     let base = unix_now();
     for number in 1..=4u8 {
         show(&recording, picture(number * 50));
+        if number == 4 {
+            break; // Never went out.
+        }
         recording.worker_event(&json!({
             "kind": "frame_sent", "frame": number, "bytes": 900, "encode_ms": 4.0,
             "at": base + f64::from(number),
         }));
     }
-    let ntp = (base + 2.1) * 1000.0 + NTP_EPOCH_MS;
-    recording.event(
-        base + 4.5,
-        "in",
-        &json!({"type": "computer.commands", "updates": [{
-            "op": "ready", "command_id": "a", "input_video_capture_ntp_ms": ntp as u64,
-            "command": {"type": "computer.click", "x": 1, "y": 2}
-        }]}),
-    );
-    recording.event(
-        unix_now() - 1.0,
-        "out",
-        &json!({"type": "computer.command.results"}),
-    );
+    let batch = |ts: f64, id: &str, kind: &str, seen: f64| {
+        let ntp = (seen > 0.0).then_some((seen * 1000.0 + NTP_EPOCH_MS) as u64);
+        let event = json!({"type": "computer.commands", "updates": [{
+            "op": "ready", "command_id": id, "input_video_capture_ntp_ms": ntp.unwrap_or(0),
+            "command": {"type": kind, "x": 1, "y": 2}
+        }]});
+        recording.event(ts, "in", &event);
+    };
+    let end = |id: &str| {
+        let event = json!({"command_id": id, "ms": 1.0, "status": "succeeded"});
+        recording.event(unix_now() - 1.0, "command_end", &event);
+    };
+    batch(base + 4.3, "sleep", "computer.sleep", 0.0);
+    batch(base + 4.5, "a", "computer.click", base + 2.1);
+    batch(base + 4.6, "b", "computer.scroll", 0.0);
+    // The end of the sleep says nothing about the click after it.
+    end("sleep");
+    show(&recording, picture(220));
+    end("a");
     show(&recording, picture(250));
     recording.finish(&Ok(())).await;
     let images: Vec<_> = events(&dir)?
@@ -141,37 +153,50 @@ async fn a_batch_keeps_the_frame_it_was_based_on_and_the_result() -> Result<()> 
             format!("{} {}", event["why"].as_str().unwrap(), event["frame"])
         })
         .collect();
-    assert_eq!(images, ["sample 1", "before 2", "after 5"]);
+    assert_eq!(images, ["sample 1", "before 2", "latest 3", "after 6"]);
     let report = review::report(&dir)?;
-    assert!(
-        report.contains("based on frame 2 from 2.50 s before"),
-        "{report}"
-    );
+    for expected in [
+        "based on frame 2 from 2.50 s before",
+        "Screen after the click",
+    ] {
+        assert!(
+            report.contains(expected),
+            "missing {expected:?} in\n{report}"
+        );
+    }
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_stuck_disk_never_blocks_the_session() -> Result<()> {
     let root = tempfile::tempdir()?;
     let dir = create_folder(root.path(), SystemTime::now())?;
-    let file = create_file(&dir.join("events.jsonl"))?;
-    let (release, stuck) = std::sync::mpsc::channel::<()>();
-    let recording = Recording::launch(dir.clone(), file, Notice::default(), move || {
-        let _ = stuck.recv();
-    });
+    // Writing blocks once the pipe is full, until someone reads it.
+    let (mut disk, file) = std::io::pipe()?;
+    let file = File::from(std::os::fd::OwnedFd::from(file));
+    let recording = Recording::launch(dir, file, Notice::default(), true);
     let began = Instant::now();
-    for number in 0..QUEUED_ENTRIES + 500 {
+    let total = QUEUED_ENTRIES as u64 + 5000;
+    for number in 0..total {
         recording.event(1.0, "ui", &json!({"message": number}));
     }
-    show(&recording, picture(9));
     assert!(began.elapsed() < Duration::from_secs(5));
-    release.send(())?;
+    let reader = std::thread::spawn(move || std::io::read_to_string(&mut disk));
     recording.finish(&Ok(())).await;
-    let lost: u64 = events(&dir)?
+    drop(recording);
+    let text = reader.join().unwrap()?;
+    let rows: Vec<Value> = text
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let written = rows.iter().filter(|row| row["dir"] == "ui").count() as u64;
+    let lost: u64 = rows
         .iter()
         .filter_map(|row| row["event"]["lost_entries"].as_u64())
         .sum();
-    assert_eq!(lost, 501);
+    assert!(lost > 0);
+    assert_eq!(written + lost, total);
     Ok(())
 }
 
@@ -186,7 +211,8 @@ async fn a_full_disk_is_reported_once_and_ends_only_the_recording() -> Result<()
         ..Default::default()
     };
     let full = OpenOptions::new().write(true).open("/dev/full")?;
-    let recording = Recording::launch(dir, full, notice, || ());
+    create_file(&dir.join("events.jsonl"))?;
+    let recording = Recording::launch(dir.clone(), full, notice, true);
     recording.event(1.0, "ui", &json!({"message": "one"}));
     let Some(SessionEvent::Log(message)) = told.recv().await else {
         panic!("expected a notice");
@@ -198,6 +224,8 @@ async fn a_full_disk_is_reported_once_and_ends_only_the_recording() -> Result<()
     assert!(recording.worker_event(&json!({"kind": "recording_failed", "message": "audio"})));
     recording.finish(&Ok(())).await;
     assert!(told.try_recv().is_err());
+    let report = review::report(&dir)?;
+    assert!(report.contains("RECORDING STOPPED EARLY: "), "{report}");
     Ok(())
 }
 
@@ -281,6 +309,11 @@ fn a_crashed_recording_can_still_be_reviewed() -> Result<()> {
             json!({"state": "started", "audio_ms": 900}),
         ),
         row(103.0, "speech", json!({"state": "ended", "audio_ms": 2900})),
+        row(
+            103.1,
+            "audio_stopped",
+            json!({"error": "Audio recording stopped"}),
+        ),
         row(103.2, "in", command("w", "computer.wait")),
         row(
             103.2,
@@ -310,6 +343,7 @@ fn a_crashed_recording_can_still_be_reviewed() -> Result<()> {
         "Unfinished commands       1",
         "click -> started, never finished",
         "Unreadable lines          1",
+        "STOPPED EARLY at 3.10",
         "Frame age when sent       not measured",
     ] {
         assert!(
@@ -331,9 +365,13 @@ fn old_recordings_are_deleted_and_nothing_else() -> Result<()> {
         assert_eq!(started_at(&id_for(time)), Some(days * 86_400 + 3661));
     }
     let day = Duration::from_secs(86_400);
-    for age in [now - 15 * day, now - 13 * day] {
-        create_folder(root.path(), age)?;
+    for age in [15, 13] {
+        let dir = create_folder(root.path(), now - age * day)?;
+        create_file(&dir.join("settings.json"))?;
+        create_file(&dir.join("events.jsonl"))?;
     }
+    // Someone else's folder with a name like ours.
+    fs::create_dir(root.path().join("2025-01-01T00-00-00Z"))?;
     fs::create_dir(root.path().join("notes"))?;
     let again = create_folder(root.path(), now - 13 * day)?;
     assert!(again.ends_with("2026-12-17T06-56-25Z-2"));
@@ -344,7 +382,47 @@ fn old_recordings_are_deleted_and_nothing_else() -> Result<()> {
     left.sort();
     assert_eq!(
         left,
-        ["2026-12-17T06-56-25Z", "2026-12-17T06-56-25Z-2", "notes"]
+        [
+            "2025-01-01T00-00-00Z",
+            "2026-12-17T06-56-25Z",
+            "2026-12-17T06-56-25Z-2",
+            "notes"
+        ]
     );
+    Ok(())
+}
+
+#[test]
+fn a_typed_retry_ends_the_wait_for_an_answer_to_speech() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let row = |ts: f64, dir: &str, event: Value| {
+        json!({"ts": ts, "dir": dir, "event": event}).to_string()
+    };
+    let text = [
+        row(100.0, "speech", json!({"state": "started", "audio_ms": 0})),
+        row(101.0, "speech", json!({"state": "ended", "audio_ms": 1000})),
+        row(
+            104.0,
+            "out",
+            json!({"type": "input.text.append", "text": "Click it"}),
+        ),
+        row(
+            104.5,
+            "in",
+            json!({"type": "computer.commands", "updates": [
+            {"op": "ready", "command_id": "a", "command": {"type": "computer.click"}}]}),
+        ),
+    ];
+    fs::write(root.path().join("events.jsonl"), text.join("\n"))?;
+    let report = review::report(root.path())?;
+    for expected in [
+        "End of speech to command  not measured (no command followed)",
+        "Typed request to command  500 ms (once)",
+    ] {
+        assert!(
+            report.contains(expected),
+            "missing {expected:?} in\n{report}"
+        );
+    }
     Ok(())
 }

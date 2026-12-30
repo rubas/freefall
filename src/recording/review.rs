@@ -10,6 +10,8 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use super::{is_wait, seen_at, sessions_dir, started_at, unix_now};
+// Texts come from the screen and the service, so this keeps escape codes out of the terminal.
+use crate::session::marker_text;
 
 /// A capture gets a line in the timeline from here on, if it also took twice the median.
 const SLOW_CAPTURE_MS: f64 = 250.0;
@@ -75,10 +77,13 @@ impl Loaded {
     }
 
     fn outcome(&self) -> String {
+        if let Ok(reason) = fs::read_to_string(self.dir.join("stopped.txt")) {
+            return format!("RECORDING STOPPED EARLY: {}", marker_text(&reason));
+        }
         match self.all("closed").next_back() {
             None => "no end recorded (crashed, killed or still running)".into(),
             Some(closed) => match closed.event["error"].as_str() {
-                Some(error) => format!("ended with an error: {}", clean(error)),
+                Some(error) => format!("ended with an error: {}", marker_text(error)),
                 None => "ended normally".into(),
             },
         }
@@ -86,6 +91,7 @@ impl Loaded {
 }
 
 struct Command {
+    id: String,
     summary: String,
     kind: String,
     wait: bool,
@@ -122,6 +128,7 @@ fn commands(loaded: &Loaded) -> Vec<Command> {
                     let command = &update["command"];
                     index.insert(id, commands.len());
                     commands.push(Command {
+                        id: id.to_owned(),
                         summary: describe(command),
                         kind: name(command).to_owned(),
                         wait: is_wait(command),
@@ -145,7 +152,7 @@ fn commands(loaded: &Loaded) -> Vec<Command> {
                     command.end = Some(End {
                         ms: event["ms"].as_f64().unwrap_or_default(),
                         status: event["status"].as_str().unwrap_or_default().to_owned(),
-                        reason: event["reason"].as_str().map(clean),
+                        reason: event["reason"].as_str().map(marker_text),
                     });
                 }
             }
@@ -162,7 +169,7 @@ fn name(command: &Value) -> &str {
 
 /// All fields of a command on one line, such as `click at 310, 360 button=left`.
 fn describe(command: &Value) -> String {
-    let mut out = clean(name(command));
+    let mut out = marker_text(name(command));
     let coordinate = |key: &str| {
         let value = &command[key];
         value.as_f64().or_else(|| value["absolute"].as_f64())
@@ -172,7 +179,7 @@ fn describe(command: &Value) -> String {
         let _ = write!(out, " at {x:.0}, {y:.0}");
     }
     if let Some(text) = command["text"].as_str() {
-        let _ = write!(out, " \"{}\"", shorten(&clean(text), 300));
+        let _ = write!(out, " \"{}\"", shorten(&marker_text(text), 300));
     }
     for (key, value) in command.as_object().into_iter().flatten() {
         if matches!(key.as_str(), "type" | "text")
@@ -181,18 +188,12 @@ fn describe(command: &Value) -> String {
         {
             continue;
         }
-        let text = value.as_str().map_or_else(|| value.to_string(), clean);
+        let text = value
+            .as_str()
+            .map_or_else(|| value.to_string(), marker_text);
         let _ = write!(out, " {key}={}", shorten(&text, 60));
     }
     out
-}
-
-/// The text comes from the screen and the service, so keep escape codes out of the terminal.
-fn clean(text: &str) -> String {
-    text.replace(
-        |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
-        " ",
-    )
 }
 
 fn shorten(text: &str, limit: usize) -> String {
@@ -305,7 +306,6 @@ impl<'a> Report<'a> {
             .collect();
         let sent = loaded
             .all("frame_sent")
-            .filter(|row| row.event["bytes"] != 0)
             .filter_map(|row| {
                 let number = row.event["frame"].as_u64()?;
                 Some((number, row.ts, (row.ts - captured.get(&number)?) * 1000.0))
@@ -402,7 +402,7 @@ impl<'a> Report<'a> {
             on("task_memory", "task memory"),
         ];
         let parts: Vec<String> = parts.into_iter().flatten().collect();
-        let _ = writeln!(self.out, "{}", clean(&parts.join(" · ")));
+        let _ = writeln!(self.out, "{}", marker_text(&parts.join(" · ")));
     }
 
     fn summary(&mut self) {
@@ -536,11 +536,15 @@ impl<'a> Report<'a> {
 
     fn speed_of_reaction(&mut self) {
         let speech = self.speech();
-        let starts: Vec<f64> = speech.iter().map(|(start, _)| *start).collect();
+        let typed = self.typed();
+        // Any new request ends the wait for an answer to the one before.
+        let mut requests: Vec<f64> = speech.iter().map(|(start, _)| *start).collect();
+        requests.extend(&typed);
+        requests.sort_by(f64::total_cmp);
         let spoken: Vec<(f64, f64)> = speech
             .iter()
             .filter_map(|(_, end)| *end)
-            .map(|end| (end, next(&starts, end)))
+            .map(|end| (end, next(&requests, end)))
             .collect();
         let missing = if self.loaded.dir.join("mic.ogg").exists() {
             "no speech was detected"
@@ -565,8 +569,7 @@ impl<'a> Report<'a> {
             );
             self.row("Speech", text);
         }
-        let typed = self.typed();
-        let asked: Vec<(f64, f64)> = typed.iter().map(|at| (*at, next(&typed, *at))).collect();
+        let asked: Vec<(f64, f64)> = typed.iter().map(|at| (*at, next(&requests, *at))).collect();
         let text = reaction(&asked, &self.commands, "nothing was typed");
         self.row("Typed request to command", text);
         let based: Vec<f64> = self
@@ -582,7 +585,8 @@ impl<'a> Report<'a> {
     /// Number and sending time of the frame a command was based on.
     fn frame_for(&self, command: &Command) -> Option<(u64, f64)> {
         let seen = command.seen?;
-        self.sent
+        let after = self.sent.partition_point(|(_, at, _)| *at < seen);
+        self.sent[after.saturating_sub(1)..self.sent.len().min(after + 1)]
             .iter()
             .min_by(|(_, a, _), (_, b, _)| (a - seen).abs().total_cmp(&(b - seen).abs()))
             .map(|(number, at, _)| (*number, *at))
@@ -648,13 +652,6 @@ impl<'a> Report<'a> {
             .into_iter()
             .filter(|name| self.loaded.dir.join(name).exists())
             .collect();
-        if files.is_empty() {
-            self.row(
-                "Audio",
-                "not recorded (no audio was sent, or the browser sent it)",
-            );
-            return;
-        }
         let gaps: Vec<(&str, f64)> = self
             .loaded
             .all("audio_gap")
@@ -665,8 +662,20 @@ impl<'a> Report<'a> {
                 )
             })
             .collect();
-        let text = format!("{}, {} gaps", files.join(" and "), gaps.len());
+        let text = if files.is_empty() {
+            "not recorded (no audio was sent, or the browser sent it)".into()
+        } else {
+            format!("{}, {} gaps", files.join(" and "), gaps.len())
+        };
         self.row("Audio", text);
+        let loaded = self.loaded;
+        for stopped in loaded.all("audio_stopped") {
+            let text = format!(
+                "STOPPED EARLY at {:.2}, later speech and gaps are missing",
+                stopped.ts - loaded.start()
+            );
+            self.row("", text);
+        }
         for (reason, count) in tally(gaps.iter().map(|(reason, _)| *reason)) {
             let total: f64 = gaps
                 .iter()
@@ -688,7 +697,7 @@ impl<'a> Report<'a> {
         }
         self.slow_frames(&mut lines);
         for event in &self.loaded.events {
-            if let Some(text) = describe_event(event, start) {
+            if let Some(text) = describe_event(event, &self.commands, start) {
                 lines.push(Line {
                     ts: event.ts,
                     text,
@@ -818,8 +827,12 @@ fn gap_reason(event: &Value) -> &str {
 }
 
 /// The timeline text for everything except commands and frames.
-fn describe_event(Event { ts, dir, event }: &Event, start: f64) -> Option<String> {
-    let text = |key: &str| clean(event[key].as_str().unwrap_or_default());
+fn describe_event(
+    Event { ts, dir, event }: &Event,
+    commands: &[Command],
+    start: f64,
+) -> Option<String> {
+    let text = |key: &str| marker_text(event[key].as_str().unwrap_or_default());
     let quoted =
         |who: &str, value: String| (!value.is_empty()).then(|| format!("{who}: \"{value}\""));
     match dir.as_str() {
@@ -832,11 +845,11 @@ fn describe_event(Event { ts, dir, event }: &Event, start: f64) -> Option<String
                 let label = ["title", "text", "label"]
                     .iter()
                     .find_map(|key| event[*key].as_str());
-                quoted("Skydive status", clean(label?))
+                quoted("Skydive status", marker_text(label?))
             }
             "error" => Some(format!(
                 "Service error: {}",
-                clean(&event["error"].to_string())
+                marker_text(&event["error"].to_string())
             )),
             kind => {
                 let mut rest = event.clone();
@@ -845,8 +858,8 @@ fn describe_event(Event { ts, dir, event }: &Event, start: f64) -> Option<String
                 }
                 Some(format!(
                     "Received {} {}",
-                    clean(kind),
-                    shorten(&clean(&rest.to_string()), 200)
+                    marker_text(kind),
+                    shorten(&marker_text(&rest.to_string()), 200)
                 ))
             }
         },
@@ -868,12 +881,16 @@ fn describe_event(Event { ts, dir, event }: &Event, start: f64) -> Option<String
         "image" => {
             let file = event["file"]
                 .as_str()
-                .map_or_else(|| format!("not saved, {}", text("error")), clean);
+                .map_or_else(|| format!("not saved, {}", text("error")), marker_text);
             let what = match event["why"].as_str()? {
-                "before" => "Screen Skydive saw",
-                "latest" => "Latest screen sent, Skydive didn't say which one it used",
-                "after" => "Screen afterwards",
-                _ => "Screen",
+                "before" => "Screen Skydive saw".to_owned(),
+                "latest" => "Latest screen sent, Skydive didn't say which one it used".to_owned(),
+                "after" => {
+                    let command = commands.iter().find(|c| event["command_id"] == *c.id)?;
+                    let at = command.arrived - start;
+                    format!("Screen after the {} from {at:.2}", command.kind)
+                }
+                _ => "Screen".to_owned(),
             };
             // An unchanged screen is saved once, under the number of its first saved frame.
             let frame = event["frame"].as_u64().unwrap_or_default();
@@ -884,6 +901,7 @@ fn describe_event(Event { ts, dir, event }: &Event, start: f64) -> Option<String
             };
             Some(format!("  {what}: {file}{unchanged}"))
         }
+        "audio_stopped" => Some(text("error")),
         "frame_failed" => Some(format!(
             "Capture failed after {}: {}",
             duration(event["capture_ms"].as_f64().unwrap_or_default()),
@@ -911,7 +929,7 @@ fn describe_event(Event { ts, dir, event }: &Event, start: f64) -> Option<String
             event["lost_entries"]
         )),
         "closed" => Some(match event["error"].as_str() {
-            Some(error) => format!("Session ended with an error: {}", clean(error)),
+            Some(error) => format!("Session ended with an error: {}", marker_text(error)),
             None => format!("Session ended after {}", duration((ts - start) * 1000.0)),
         }),
         _ => None,
@@ -944,7 +962,7 @@ fn ids(sessions: &Path) -> Vec<String> {
         .filter_map(|entry| entry.file_name().into_string().ok())
         .filter(|id| started_at(id).is_some())
         .collect();
-    ids.sort_by_key(|id| (started_at(id), id.len(), id.clone()));
+    ids.sort_by_cached_key(|id| (started_at(id), id.len(), id.clone()));
     ids
 }
 

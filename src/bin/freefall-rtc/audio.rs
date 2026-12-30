@@ -40,6 +40,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use webrtc::data_channel::DataChannel;
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 #[cfg(any(target_os = "linux", windows, test))]
@@ -75,6 +76,8 @@ pub struct Options {
 #[derive(Default)]
 pub struct Stats {
     record: Option<PathBuf>,
+    /// Audio files that are still being written.
+    recordings: TaskTracker,
     #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     report_voice: bool,
     sent: AtomicU64,
@@ -1494,6 +1497,12 @@ impl MicPriority {
         self.route(speech, mic, desktop)
     }
 
+    /// The microphone audio that the next `select` can send.
+    fn upcoming(&self) -> [i16; FRAME] {
+        let due = self.preroll.len() == Self::PREROLL_FRAMES;
+        if due { self.preroll[0] } else { [0; FRAME] }
+    }
+
     fn route(&mut self, speech: bool, mic: [i16; FRAME], desktop: [i16; FRAME]) -> [i16; FRAME] {
         self.preroll.push_back(mic);
         let delayed = if self.preroll.len() > Self::PREROLL_FRAMES {
@@ -1673,7 +1682,7 @@ impl Source {
         let mut tap = stats
             .record
             .as_deref()
-            .and_then(|dir| recording::Tap::open(dir, &self));
+            .and_then(|dir| recording::Tap::open(dir, &self, stats.recordings.token()));
         loop {
             tokio::select! {
                 biased;
@@ -1681,7 +1690,7 @@ impl Source {
                 _ = clock.tick() => {}
             }
             let muted = mic_source && mic_muted.load(Relaxed);
-            // The microphone before desktop audio replaces it.
+            // The microphone audio of this packet, even if desktop audio replaces it.
             let mut spoken = None;
             match &mut self {
                 Self::Wav(file) => {
@@ -1708,7 +1717,7 @@ impl Source {
                     }
                     #[cfg(any(target_os = "linux", windows))]
                     if let Some((monitor, selector)) = &mut priority {
-                        spoken = Some(pcm);
+                        spoken = Some(selector.upcoming());
                         pcm = selector.select(pcm, monitor.frame()?, stats.report_voice && !muted);
                     } else if let Some(voice) = &mut voice {
                         voice.detect(&pcm, !muted);
@@ -2174,6 +2183,8 @@ impl Audio {
     pub async fn finish(&mut self) -> Result<()> {
         self.cancel.cancel();
         self.tx.shutdown().await;
+        self.stats.recordings.close();
+        let _ = time::timeout(recording::FINISH, self.stats.recordings.wait()).await;
         self.sink.lock().await.finish().await?;
         send(self.stats.snapshot(true));
         Ok(())
@@ -2574,8 +2585,10 @@ while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
         }
         let mic = [-456; FRAME];
         for _ in 0..MicPriority::PREROLL_FRAMES {
+            assert_eq!(selector.upcoming(), [0; FRAME]);
             assert_eq!(selector.route(false, mic, desktop), desktop);
         }
+        assert_eq!(selector.upcoming(), mic);
         assert_eq!(selector.route(true, mic, desktop), mic);
         for _ in 0..10 {
             assert_eq!(selector.route(false, mic, desktop), mic);
