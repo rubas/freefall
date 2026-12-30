@@ -268,6 +268,8 @@ pub struct ConfigFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_memory: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_sessions: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub windows_input_grace_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hyprland_bindings: Option<bool>,
@@ -704,6 +706,7 @@ mod tests {
             overlay: Some(false),
             typewriter: Some(true),
             task_memory: Some(true),
+            record_sessions: Some(true),
             windows_input_grace_ms: Some(2500),
             hyprland_bindings: Some(false),
             portal_input: Some(PortalInputMode::Dbus),

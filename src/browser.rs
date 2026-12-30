@@ -88,6 +88,7 @@ struct OfferSlot {
     used: bool,
     planner: Option<protocol::PlannerClient>,
     memory: Option<crate::task_memory::Link>,
+    trace: Trace,
 }
 
 struct PendingPeer {
@@ -202,19 +203,24 @@ struct Offer {
 
 async fn offer(State(app): State<Shared>, Json(body): Json<Offer>) -> Result<Response, StatusCode> {
     let id = Uuid::parse_str(&body.id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let (cancel, planner, memory) = {
+    let (cancel, planner, memory, trace) = {
         let mut active = app.active.lock().unwrap();
         let slot = active
             .as_mut()
             .filter(|s| s.id == id && !s.used)
             .ok_or(StatusCode::CONFLICT)?;
         slot.used = true;
-        (slot.cancel.clone(), slot.planner.take(), slot.memory.take())
+        (
+            slot.cancel.clone(),
+            slot.planner.take(),
+            slot.memory.take(),
+            slot.trace.clone(),
+        )
     };
     let reply = tokio::select! {
         biased;
         _ = cancel.cancelled()=>return Err(StatusCode::GONE),
-        result = protocol::signal_with_planner(&app.opts,app.screen,&app.capture,&app.trace,&body.sdp,planner,memory)=>result,
+        result = protocol::signal_with_planner(&app.opts,app.screen,&app.capture,&trace,&body.sdp,planner,memory)=>result,
     };
     match reply {
         Ok((status, sdp)) if status.is_success() => {
@@ -364,7 +370,11 @@ async fn connection(
         planner.interval_seconds = saved.interval_seconds;
         planner.review_on_report = saved.review_on_report;
     }
-    let (session, events, peer) = session::pair(&opts, &app.trace, &backend.capture);
+    let trace = app
+        .trace
+        .clone()
+        .recorded(&opts, app.screen, app.bar_observer.clone());
+    let (session, events, peer) = session::pair(&opts, &trace, &backend.capture);
     let (session, control) = match app.bar.lock().unwrap().take() {
         Some(bar) => (session.with_observer(bar.observer), Some(bar.control)),
         None if opts.bar => return,
@@ -373,6 +383,7 @@ async fn connection(
     if let Some(slot) = app.active.lock().unwrap().as_mut() {
         slot.planner = session.planner_client();
         slot.memory = session.memory.clone();
+        slot.trace = trace.clone();
     }
     let mut reason = "Disconnected";
     let mut code = 1000;
@@ -415,7 +426,7 @@ async fn connection(
         reason = "Session failed. Check freefall logs.";
         code = 1011;
     }
-    app.trace.record("end", &json!({"transport":"chrome"}));
+    trace.record("end", &json!({"transport":"chrome"}));
     let close = sink.send(Message::Close(Some(CloseFrame {
         code,
         reason: reason.into(),
@@ -425,6 +436,7 @@ async fn connection(
     if let Err(error) = &reset {
         eprintln!("[SESSION] Reset failed: {error:#}");
     }
+    trace.recording.finish(&result).await;
     drop(backend);
     if !app.opts.ui {
         let outcome = reset.and(result).and_then(|_| {
@@ -473,6 +485,7 @@ async fn upgrade(
         used: false,
         planner: None,
         memory: None,
+        trace: app.trace.clone(),
     });
     let lease = Lease(app.clone(), id);
     Ok(ws
@@ -1215,6 +1228,7 @@ mod tests {
                     used: false,
                     planner: None,
                     memory: None,
+                    trace: app.trace.clone(),
                 });
                 assert!(matches!(
                     futures_util::poll!(Box::pin(update_overlay(&app, false))),

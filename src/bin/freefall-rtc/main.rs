@@ -8,7 +8,7 @@ mod peer;
 
 use std::io::{self, Read, Write};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
@@ -271,6 +271,7 @@ async fn run(
     events: &Events,
     sound: &mut audio::Audio,
     proxy: Option<std::net::SocketAddrV4>,
+    recorded: bool,
 ) -> Result<()> {
     let audio = sound.add_tracks(pc).await?;
     let video = SampleTrack::add(
@@ -352,11 +353,13 @@ async fn run(
     let mut previous = Instant::now();
     let mut last_report = previous;
     let mut frames = 0u64;
+    let mut received = 0u64;
     sound.start(audio, Arc::clone(&dc));
     while let Some(packet) = read_message(&mut reader)? {
         match classify_packet(&packet)? {
             IncomingPacket::Jpeg(_) | IncomingPacket::Raw(_) | IncomingPacket::Repeat => {
                 encoder.ingest(packet)?;
+                received += 1;
                 // RTP can start as soon as DTLS is ready, independently of the SCTP handshake.
                 if !events.connected() {
                     continue;
@@ -376,11 +379,19 @@ async fn run(
                     };
                     log(format!("[RTC] Waiting for data channel, SCTP {sctp}"));
                 }
+                let encoding = Instant::now();
                 let data = encoder.encode_current()?;
                 let now = Instant::now();
                 let duration =
                     (now - previous).clamp(Duration::from_millis(1), Duration::from_millis(250));
                 previous = now;
+                if recorded {
+                    send(json!({
+                        "kind": "frame_sent", "frame": received, "bytes": data.len(),
+                        "encode_ms": (now - encoding).as_micros() as f64 / 1000.0,
+                        "at": SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64(),
+                    }));
+                }
                 if !data.is_empty() {
                     video.write(data, duration).await?;
                     frames += 1;
@@ -439,7 +450,7 @@ async fn main() -> Result<()> {
         .await?
     };
     sound.receive(tracks);
-    let result = run(&pc, &events, &mut sound, proxy).await;
+    let result = run(&pc, &events, &mut sound, proxy, options.record.is_some()).await;
     sound.finish().await?;
     pc.close().await?;
     result
