@@ -1828,6 +1828,7 @@ dependencies = [
  "image",
  "jpeg-decoder",
  "ksni",
+ "memmap2",
  "openh264",
  "opus",
  "pipewire",

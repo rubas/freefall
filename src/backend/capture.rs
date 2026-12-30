@@ -17,6 +17,8 @@ use tokio::sync::watch;
 use super::ios::IosCapture;
 #[cfg(target_os = "linux")]
 use super::portal::{PortalCapture, PortalOpenResult};
+#[cfg(target_os = "linux")]
+use super::screencopy::Screencopy;
 use super::webos::WebosCapture;
 #[cfg(windows)]
 use super::win_capture::{MonitorTarget, WinCapturer};
@@ -593,6 +595,8 @@ pub struct Monitor {
     portal: Option<PortalCapture>,
     #[cfg(target_os = "linux")]
     pub(crate) x11: Option<Arc<super::x11::Desktop>>,
+    #[cfg(target_os = "linux")]
+    screencopy: Screencopy,
     hyprland_tiles: Option<Arc<Mutex<HyprlandTiles>>>,
     wayland_capture: Arc<AtomicU8>,
 }
@@ -620,6 +624,8 @@ impl Monitor {
             portal: None,
             #[cfg(target_os = "linux")]
             x11: None,
+            #[cfg(target_os = "linux")]
+            screencopy: Screencopy::default(),
             hyprland_tiles: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         }
@@ -643,6 +649,8 @@ impl Monitor {
             portal: Some(opened.capture.clone()),
             #[cfg(target_os = "linux")]
             x11: None,
+            #[cfg(target_os = "linux")]
+            screencopy: Screencopy::default(),
             hyprland_tiles: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         }
@@ -802,6 +810,8 @@ impl Monitor {
                 portal: None,
                 #[cfg(target_os = "linux")]
                 x11: None,
+                #[cfg(target_os = "linux")]
+                screencopy: Screencopy::default(),
                 hyprland_tiles: None,
                 wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
             });
@@ -860,6 +870,8 @@ impl Monitor {
             portal: None,
             #[cfg(target_os = "linux")]
             x11: None,
+            #[cfg(target_os = "linux")]
+            screencopy: Screencopy::default(),
             hyprland_tiles: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         })
@@ -958,6 +970,8 @@ impl Monitor {
             portal: None,
             #[cfg(target_os = "linux")]
             x11: None,
+            #[cfg(target_os = "linux")]
+            screencopy: Screencopy::default(),
             hyprland_tiles: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         })
@@ -1427,6 +1441,8 @@ impl Monitor {
             portal: None,
             #[cfg(target_os = "linux")]
             x11: None,
+            #[cfg(target_os = "linux")]
+            screencopy: Screencopy::default(),
             hyprland_tiles: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_GRIM)),
         }
@@ -1998,6 +2014,22 @@ async fn capture_grim(
         return monitor
             .capture_hyprland_tiles(tiles, banner, stale, encoding)
             .await;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(output) = &monitor.output {
+        let (screencopy, output, screen) =
+            (monitor.screencopy.clone(), output.clone(), monitor.screen);
+        let banner = banner.clone();
+        let frame = tokio::task::spawn_blocking(move || {
+            screencopy
+                .frame(&output, screen)?
+                .map(|rgb| finish_rgb_frame(rgb, banner.as_ref(), encoding))
+                .transpose()
+        })
+        .await??;
+        if let Some(frame) = frame {
+            return Ok((!stale.is_some_and(StaleCheck::is_stale)).then_some(frame));
+        }
     }
     let mut cmd = grim_command();
     let scale = || monitor.screen.height as f64 / monitor.dimensions.read().unwrap().1 as f64;
