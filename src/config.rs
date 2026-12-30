@@ -25,7 +25,7 @@ pub const DEFAULT_REASONING_EFFORT: &str = "low";
 pub const SUGGESTED_INPUT_GRACE_MS: u64 = 1500;
 pub const DEFAULT_FPS: f64 = 10.0;
 pub const DEFAULT_MIC: bool = true;
-pub const DEFAULT_AUTO_UPDATE: bool = true;
+pub const DEFAULT_AUTO_UPDATE: bool = false;
 /// Half the collapsed bar height, also the default for fully rounded ends.
 pub const MAX_BAR_CORNER_RADIUS: u8 = 25;
 pub const PLANNER_INTERVAL: std::ops::RangeInclusive<u64> = 5..=3600;

@@ -27,10 +27,10 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Default GitHub Releases API endpoint for latest stable release metadata.
 pub const DEFAULT_RELEASE_API_URL: &str =
-    "https://api.github.com/repos/colonelpanic8/freefall/releases/latest";
+    "https://api.github.com/repos/rubas/freefall/releases/latest";
 
 /// Public releases page for manual downloads and release notes.
-pub const RELEASES_PAGE_URL: &str = "https://github.com/colonelpanic8/freefall/releases/latest";
+pub const RELEASES_PAGE_URL: &str = "https://github.com/rubas/freefall/releases/latest";
 
 /// Initial delay before running the automatic background update check in `--bar`.
 pub const AUTO_CHECK_INITIAL_DELAY: Duration = Duration::from_secs(5);
@@ -314,8 +314,7 @@ pub(crate) fn detect_install_kind_for(
 
     if raw.starts_with("/nix/store/") {
         return InstallKind::PackageManaged {
-            hint: "Update via your Nix flake or `nix run github:colonelpanic8/freefall`."
-                .to_owned(),
+            hint: "Update via your Nix flake or `nix run github:rubas/freefall`.".to_owned(),
         };
     }
     if lower.contains("/target/debug/")
@@ -1792,37 +1791,35 @@ mod tests {
 
         let (tag, html, base) = parse_latest_release_redirect(
             &request,
-            "https://github.com/colonelpanic8/freefall/releases/tag/v0.13.1",
+            "https://github.com/rubas/freefall/releases/tag/v0.13.1",
         )?;
         assert_eq!(tag, "v0.13.1");
         assert_eq!(
             html.as_str(),
-            "https://github.com/colonelpanic8/freefall/releases/tag/v0.13.1"
+            "https://github.com/rubas/freefall/releases/tag/v0.13.1"
         );
         assert_eq!(
             base.join("SHA256SUMS")?.as_str(),
-            "https://github.com/colonelpanic8/freefall/releases/download/v0.13.1/SHA256SUMS"
+            "https://github.com/rubas/freefall/releases/download/v0.13.1/SHA256SUMS"
         );
 
-        let (tag, _, base) = parse_latest_release_redirect(
-            &request,
-            "/ColonelPanic8/Freefall/releases/tag/v0.14.0",
-        )?;
+        let (tag, _, base) =
+            parse_latest_release_redirect(&request, "/Rubas/Freefall/releases/tag/v0.14.0")?;
         assert_eq!(tag, "v0.14.0");
         assert_eq!(
             base.as_str(),
-            "https://github.com/colonelpanic8/freefall/releases/download/v0.14.0/"
+            "https://github.com/rubas/freefall/releases/download/v0.14.0/"
         );
 
         for bad in [
-            "https://evil.example.com/colonelpanic8/freefall/releases/tag/v9.9.9",
-            "http://github.com/colonelpanic8/freefall/releases/tag/v9.9.9",
-            "https://github.com:8443/colonelpanic8/freefall/releases/tag/v9.9.9",
-            "https://github.com/colonelpanic8/freefall/releases",
+            "https://evil.example.com/rubas/freefall/releases/tag/v9.9.9",
+            "http://github.com/rubas/freefall/releases/tag/v9.9.9",
+            "https://github.com:8443/rubas/freefall/releases/tag/v9.9.9",
+            "https://github.com/rubas/freefall/releases",
             "https://github.com/someone/else/releases/tag/v9.9.9",
-            "/colonelpanic8/freefall/releases/tag/",
-            "/colonelpanic8/freefall/releases/tag/v1.0.0%2F..%2Fevil",
-            "/colonelpanic8/freefall/releases/tag/v1.0.0/extra",
+            "/rubas/freefall/releases/tag/",
+            "/rubas/freefall/releases/tag/v1.0.0%2F..%2Fevil",
+            "/rubas/freefall/releases/tag/v1.0.0/extra",
         ] {
             assert!(
                 parse_latest_release_redirect(&request, bad).is_err(),
@@ -1830,7 +1827,7 @@ mod tests {
             );
         }
 
-        let not_latest = reqwest::Url::parse("https://github.com/colonelpanic8/freefall/releases")?;
+        let not_latest = reqwest::Url::parse("https://github.com/rubas/freefall/releases")?;
         assert!(parse_latest_release_redirect(&not_latest, "/x/releases/tag/v1.0.0").is_err());
         Ok(())
     }
