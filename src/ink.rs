@@ -1014,8 +1014,8 @@ pub fn is_drawing(kind: &str) -> bool {
     )
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn x11_caption_text(raw: &str) -> &str {
+/// The text without the prefix that marks a label at a place on the screen.
+pub(crate) fn caption_text(raw: &str) -> &str {
     raw.strip_prefix("@label ").unwrap_or(raw)
 }
 
@@ -1277,7 +1277,7 @@ impl Ink {
         layout: &crate::backend::x11::Layout,
     ) -> Result<Option<&'a str>> {
         let raw = cmd["text"].as_str().context("Missing ink text")?;
-        let text = x11_caption_text(raw);
+        let text = caption_text(raw);
         ensure!(
             !text.trim().is_empty() && !text.contains('\0') && text.len() <= 65536,
             "Invalid ink text"
@@ -1382,7 +1382,7 @@ impl Ink {
         let color = Color::parse(cmd["color"].as_str().unwrap_or("primary"));
         if tool == "text1" {
             let text = cmd["text"].as_str().context("Missing ink text")?;
-            self.add_card(path[0], size, color, text, now)?;
+            self.add_card(path[0], size, color, caption_text(text), now)?;
         } else if tool == "eraser" {
             let eraser = Eraser {
                 path: Arc::new(polyline(&path)?),
@@ -2309,6 +2309,17 @@ mod tests {
             assert_ne!(pixel(65, 78), 0);
             assert_eq!(pixel(65, 79), 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_label_is_drawn_without_its_prefix() -> Result<()> {
+        let drawn = |text: &str| -> Result<Vec<u32>> {
+            let mut ink = Ink::new(480, 240);
+            ink.apply(&json!({"type":"text1","points":[[96,40]],"text":text}))?;
+            pixels(&ink)
+        };
+        assert_eq!(drawn("@label Save")?, drawn("Save")?);
         Ok(())
     }
 

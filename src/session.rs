@@ -653,20 +653,16 @@ pub(crate) fn marker_text(value: &str) -> String {
     )
 }
 
-fn planner_reply_text(cmd: &Value) -> Option<&str> {
-    if !ink::is_reply(cmd) {
-        return None;
-    }
-    let text = cmd["text"].as_str()?;
-    let trimmed = text.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with("@label ")
-        || text.contains('\0')
-        || text.len() > 65536
-    {
-        return None;
-    }
-    Some(text)
+/// Whether a command is an ordinary written reply, not a label at a place on the screen.
+fn is_plain_reply(cmd: &Value) -> bool {
+    ink::is_reply(cmd)
+        && cmd["text"].as_str().is_some_and(|text| {
+            let trimmed = text.trim();
+            !trimmed.is_empty()
+                && !trimmed.starts_with("@label ")
+                && !text.contains('\0')
+                && text.len() <= 65536
+        })
 }
 
 pub(crate) fn clear_speech(transport: Transport) {
@@ -1500,8 +1496,9 @@ impl Session<'_> {
                             backend.release_inputs().await?;
                         }
                         let reply = ink::is_reply(cmd);
-                        let planner_reply =
-                            self.planner.is_some() && planner_reply_text(cmd).is_some();
+                        let undrawn_reply = (self.planner.is_some() || self.opts.no_reply_overlay)
+                            && is_plain_reply(cmd);
+                        let planner_reply = self.planner.is_some() && undrawn_reply;
                         let speech = if ink::is_drawing(kind) && !planner_reply {
                             Some(self.speech.lock().await)
                         } else {
@@ -1594,7 +1591,7 @@ impl Session<'_> {
                             }
                             res
                         } else if authorized.is_ok() || always_allowed {
-                            if planner_reply {
+                            if undrawn_reply {
                                 Ok(false)
                             } else if self.takeover.is_some() && is_wait {
                                 tokio::select! {
@@ -1650,7 +1647,7 @@ impl Session<'_> {
                                     || (self.opts.bar && backend.capture.is_x11());
                                 cmd["text"].as_str().map(|text| {
                                     if strip_x11 {
-                                        ink::x11_caption_text(text)
+                                        ink::caption_text(text)
                                     } else {
                                         text
                                     }
@@ -2402,6 +2399,43 @@ mod tests {
                 assert!(!backend.has_holds(), "{args:?} left input held");
             }
             assert_eq!(acknowledged, expected, "{args:?} after {first}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_reply_overlay_accepts_replies_without_drawing_them() -> Result<()> {
+        for (args, accepted) in [
+            (&["--interactive"][..], false),
+            (&["--interactive", "--no-reply-overlay"], true),
+        ] {
+            let opts = Options::parse_from([&["freefall"], args].concat());
+            let trace = Trace::default();
+            let mut backend = Backend::open(&opts).await?;
+            // Without a renderer, everything that is drawn fails.
+            backend.renderer = None;
+            let (session, _, mut peer) = pair(&opts, &trace, &backend.capture);
+            session.freshness.record_delivery(0);
+            let (tx, rx) = mpsc::channel(1);
+            tx.send(Command::RemoteBatch {
+                received: Instant::now(),
+                actions: ActionState::default(),
+                directive: None,
+                seq: 1,
+                ingress: Some(0),
+                event: json!({"type":"computer.commands","updates":[
+                    {"op":"ready","command_id":"reply","command":{"type":"computer.ink","tool":"text1","points":[[64,32]],"text":"Here it is"}},
+                    {"op":"ready","command_id":"label","command":{"type":"computer.ink","tool":"text1","points":[[64,32]],"text":"@label Save"}},
+                    {"op":"ready","command_id":"pen","command":{"type":"computer.ink","tool":"pen","points":[[300,300],[360,300]]}}
+                ]}),
+            })
+            .await?;
+            drop(tx);
+            session.commands(&mut backend, rx, false).await?;
+            check_results(
+                &next_acknowledgment(&mut peer).await?,
+                &[("reply", accepted), ("label", false), ("pen", false)],
+            );
         }
         Ok(())
     }

@@ -472,6 +472,10 @@ pub struct Options {
     /// Disable the transparent click-through annotation layer.
     #[arg(long)]
     no_overlay: bool,
+    /// Print Skydive's written replies without drawing them, for a client that shows them itself.
+    /// Labels and drawings stay on the overlay.
+    #[arg(long, conflicts_with_all = ["bar", "ui"])]
+    pub(crate) no_reply_overlay: bool,
     /// Reveal reply text progressively on Wayland layer-shell overlays.
     #[arg(long, conflicts_with = "no_typewriter")]
     typewriter: bool,
