@@ -18,11 +18,11 @@ use rustix::{
 };
 use wayland_client::{
     Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop,
-    globals::{GlobalListContents, registry_queue_init},
     protocol::{
         wl_buffer::WlBuffer,
-        wl_output::{self, WlOutput},
-        wl_registry,
+        wl_callback::{self, WlCallback},
+        wl_output::{self, Transform, WlOutput},
+        wl_registry::{self, WlRegistry},
         wl_shm::{Format, WlShm},
         wl_shm_pool::WlShmPool,
     },
@@ -34,7 +34,8 @@ use wayland_protocols_wlr::screencopy::v1::client::{
 
 use crate::protocol::Screen;
 
-const TIMEOUT: Duration = Duration::from_secs(3);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
+const FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Default)]
 pub(super) struct Screencopy(Arc<Mutex<Slot>>);
@@ -44,21 +45,19 @@ enum Slot {
     #[default]
     Closed,
     Open(Box<Session>),
-    /// The compositor can't do this, so `grim` takes every frame.
+    /// The compositor has no wlr-screencopy, so `grim` takes every frame.
     Unsupported,
 }
 
 impl Screencopy {
-    /// Blocks until the compositor has copied the output. `None` asks the caller to use `grim`.
+    /// Blocks until the compositor has copied the output. `None` asks the caller to use `grim`,
+    /// which also handles rotated outputs and other pixel formats.
     pub fn frame(&self, output: &str, screen: Screen) -> Result<Option<RgbImage>> {
         let mut slot = self.0.lock().unwrap();
         if matches!(*slot, Slot::Closed) {
-            *slot = match Session::open(output) {
-                Ok(session) => Slot::Open(Box::new(session)),
-                Err(e) => {
-                    eprintln!("[CAPTURE] Using grim: {e:#}");
-                    Slot::Unsupported
-                }
+            *slot = match Session::open(output)? {
+                Some(session) => Slot::Open(Box::new(session)),
+                None => Slot::Unsupported,
             };
         }
         let Slot::Open(session) = &mut *slot else {
@@ -68,7 +67,7 @@ impl Screencopy {
         if frame.is_err() {
             *slot = Slot::Closed;
         }
-        frame.map(Some)
+        frame
     }
 }
 
@@ -81,23 +80,11 @@ struct Layout {
 }
 
 impl Layout {
-    fn check(self) -> Result<()> {
-        ensure!(
-            matches!(
-                self.format,
-                Format::Xrgb8888 | Format::Argb8888 | Format::Xbgr8888 | Format::Abgr8888
-            ),
-            "the compositor sends {:?} pixels",
-            self.format
-        );
-        ensure!(
-            self.width > 0
-                && self.height > 0
-                && u64::from(self.width) * u64::from(self.height) <= 64 * 1024 * 1024
-                && self.stride == self.width * 4,
-            "unexpected buffer layout {self:?}"
-        );
-        Ok(())
+    fn supported(self) -> bool {
+        matches!(
+            self.format,
+            Format::Xrgb8888 | Format::Argb8888 | Format::Xbgr8888 | Format::Abgr8888
+        ) && self.stride == self.width * 4
     }
 
     fn len(self) -> usize {
@@ -107,6 +94,9 @@ impl Layout {
 
 #[derive(Default)]
 struct State {
+    synced: bool,
+    globals: Vec<(u32, String, u32)>,
+    rotated: Vec<WlOutput>,
     outputs: Vec<(WlOutput, String)>,
     layout: Option<Layout>,
     layouts_done: bool,
@@ -134,36 +124,51 @@ struct Session {
     shm: WlShm,
     state: State,
     queue: EventQueue<State>,
-    conn: Connection,
 }
 
 impl Session {
-    fn open(name: &str) -> Result<Self> {
-        let conn = Connection::connect_to_env()?;
-        let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
+    /// `None` when no compositor with wlr-screencopy answers.
+    fn open(name: &str) -> Result<Option<Self>> {
+        let Ok(conn) = Connection::connect_to_env() else {
+            return Ok(None);
+        };
+        let mut queue = conn.new_event_queue::<State>();
+        let mut state = State::default();
         let q = queue.handle();
-        let shm = globals.bind(&q, 1..=1, ())?;
+        let registry = conn.display().get_registry(&q, ());
+        conn.display().sync(&q, ());
+        if wait(&mut queue, &mut state, HANDSHAKE_TIMEOUT, |s| s.synced).is_err() {
+            return Ok(None);
+        }
+        let global = |state: &State, interface: &str, version: u32| {
+            let found = |(_, i, v): &&(u32, String, u32)| i == interface && *v >= version;
+            state.globals.iter().find(found).map(|(id, ..)| *id)
+        };
         // Version 3 announces when it has listed every buffer type.
-        let manager = globals
-            .bind(&q, 3..=3, ())
-            .context("no wlr-screencopy version 3")?;
-        for global in globals.contents().clone_list() {
-            if global.interface == "wl_output" && global.version >= 4 {
-                globals
-                    .registry()
-                    .bind::<WlOutput, _, _>(global.name, 4, &q, ());
+        let (Some(manager), Some(shm)) = (
+            global(&state, "zwlr_screencopy_manager_v1", 3),
+            global(&state, "wl_shm", 1),
+        ) else {
+            return Ok(None);
+        };
+        let manager = registry.bind(manager, 3, &q, ());
+        let shm = registry.bind(shm, 1, &q, ());
+        for (id, interface, version) in &state.globals {
+            if interface == "wl_output" && *version >= 4 {
+                registry.bind::<WlOutput, _, _>(*id, 4, &q, ());
             }
         }
-        let mut state = State::default();
-        queue.roundtrip(&mut state)?;
+        state.synced = false;
+        conn.display().sync(&q, ());
+        wait(&mut queue, &mut state, HANDSHAKE_TIMEOUT, |s| s.synced)?;
         let output = state
             .outputs
             .iter()
             .find(|(_, n)| n == name)
-            .with_context(|| format!("no output named {name}"))?
+            .with_context(|| format!("No output named {name}"))?
             .0
             .clone();
-        let mut session = Self {
+        Ok(Some(Self {
             buffer: None,
             resizer: Resizer::new(),
             output,
@@ -171,30 +176,7 @@ impl Session {
             shm,
             state,
             queue,
-            conn,
-        };
-        // Unsupported pixels must show up here, where the caller can still choose grim.
-        session.request()?.destroy();
-        Ok(session)
-    }
-
-    fn request(&mut self) -> Result<ZwlrScreencopyFrameV1> {
-        self.state.layout = None;
-        self.state.layouts_done = false;
-        self.state.inverted = false;
-        self.state.copied = None;
-        let q = self.queue.handle();
-        let frame = self.manager.capture_output(1, &self.output, &q, ());
-        self.wait(|state| state.layouts_done || state.copied.is_some())?;
-        let layout = self
-            .state
-            .layout
-            .context("the compositor offered no shared memory buffer")?;
-        layout.check()?;
-        if self.buffer.as_ref().is_none_or(|b| b.layout != layout) {
-            self.buffer = Some(self.allocate(layout)?);
-        }
-        Ok(frame)
+        }))
     }
 
     fn allocate(&self, layout: Layout) -> Result<Buffer> {
@@ -220,48 +202,76 @@ impl Session {
         Ok(Buffer { layout, wl, pixels })
     }
 
-    fn frame(&mut self, screen: Screen) -> Result<RgbImage> {
-        let frame = self.request()?;
-        frame.copy(&self.buffer.as_ref().context("No capture buffer")?.wl);
+    fn frame(&mut self, screen: Screen) -> Result<Option<RgbImage>> {
+        self.state.layout = None;
+        self.state.layouts_done = false;
+        self.state.inverted = false;
+        self.state.copied = None;
+        let q = self.queue.handle();
+        let frame = self.manager.capture_output(1, &self.output, &q, ());
+        self.wait(|state| state.layouts_done || state.copied.is_some())?;
+        let layout = self
+            .state
+            .layout
+            .context("The compositor offered no buffer for the output")?;
+        if !layout.supported() || self.state.rotated.contains(&self.output) {
+            frame.destroy();
+            return Ok(None);
+        }
+        let buffer = match self.buffer.take() {
+            Some(buffer) if buffer.layout == layout => buffer,
+            _ => self.allocate(layout)?,
+        };
+        frame.copy(&buffer.wl);
         self.wait(|state| state.copied.is_some())?;
         frame.destroy();
         ensure!(
             self.state.copied == Some(true),
             "The compositor could not copy the output"
         );
-        let Buffer { layout, pixels, .. } = self.buffer.as_ref().context("No capture buffer")?;
-        scale(
+        let image = scale(
             &mut self.resizer,
-            *layout,
-            pixels,
+            layout,
+            &buffer.pixels,
             self.state.inverted,
             screen,
-        )
+        )?;
+        self.buffer = Some(buffer);
+        Ok(Some(image))
     }
 
-    /// Like `blocking_dispatch`, but an output that never draws can't hang the capture.
     fn wait(&mut self, done: impl Fn(&State) -> bool) -> Result<()> {
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            self.queue.dispatch_pending(&mut self.state)?;
-            if done(&self.state) {
-                return Ok(());
+        wait(&mut self.queue, &mut self.state, FRAME_TIMEOUT, done)
+    }
+}
+
+/// Like `blocking_dispatch`, but a silent compositor can't hang the capture.
+fn wait(
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    timeout: Duration,
+    done: impl Fn(&State) -> bool,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        queue.dispatch_pending(state)?;
+        if done(state) {
+            return Ok(());
+        }
+        queue.flush()?;
+        let Some(guard) = queue.prepare_read() else {
+            continue;
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        let fd = guard.connection_fd();
+        let mut fds = [PollFd::new(&fd, PollFlags::IN | PollFlags::ERR)];
+        match poll(&mut fds, Some(&Timespec::try_from(left)?)) {
+            Ok(0) => bail!("The compositor did not answer for {} s", timeout.as_secs()),
+            Ok(_) => {
+                guard.read()?;
             }
-            self.conn.flush()?;
-            let Some(guard) = self.queue.prepare_read() else {
-                continue;
-            };
-            let left = deadline.saturating_duration_since(Instant::now());
-            let fd = guard.connection_fd();
-            let mut fds = [PollFd::new(&fd, PollFlags::IN | PollFlags::ERR)];
-            match poll(&mut fds, Some(&Timespec::try_from(left)?)) {
-                Ok(0) => bail!("The compositor sent no frame for {} s", TIMEOUT.as_secs()),
-                Ok(_) => {
-                    guard.read()?;
-                }
-                Err(rustix::io::Errno::INTR) => {}
-                Err(e) => return Err(e.into()),
-            }
+            Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
         }
     }
 }
@@ -336,21 +346,49 @@ impl Dispatch<WlOutput, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_output::Event::Name { name } = event {
-            state.outputs.push((output.clone(), name));
+        match event {
+            wl_output::Event::Name { name } => state.outputs.push((output.clone(), name)),
+            wl_output::Event::Geometry { transform, .. } => {
+                state.rotated.retain(|o| o != output);
+                if transform != WEnum::Value(Transform::Normal) {
+                    state.rotated.push(output.clone());
+                }
+            }
+            _ => {}
         }
     }
 }
 
-impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+impl Dispatch<WlRegistry, ()> for State {
     fn event(
-        _: &mut Self,
-        _: &wl_registry::WlRegistry,
-        _: wl_registry::Event,
-        _: &GlobalListContents,
+        state: &mut Self,
+        _: &WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            state.globals.push((name, interface, version));
+        }
+    }
+}
+
+impl Dispatch<WlCallback, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.synced |= matches!(event, wl_callback::Event::Done { .. });
     }
 }
 
@@ -377,7 +415,7 @@ mod tests {
             height: 4,
             stride: 16,
         };
-        layout.check()?;
+        assert!(layout.supported());
         let screen = Screen {
             width: 4,
             height: 4,
@@ -445,15 +483,12 @@ mod tests {
             height: 4,
             stride: 16,
         };
-        assert!(layout.check().is_err());
-        assert!(
-            Layout {
-                format: Format::Xrgb8888,
-                stride: 32,
-                ..layout
-            }
-            .check()
-            .is_err()
-        );
+        assert!(!layout.supported());
+        let padded = Layout {
+            format: Format::Xrgb8888,
+            stride: 32,
+            ..layout
+        };
+        assert!(!padded.supported());
     }
 }

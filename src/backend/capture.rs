@@ -2015,9 +2015,8 @@ async fn capture_grim(
             .capture_hyprland_tiles(tiles, banner, stale, encoding)
             .await;
     }
-    // A rotated output arrives unrotated, which only grim corrects.
     #[cfg(target_os = "linux")]
-    if let (Some(output), OutputTransform::Normal) = (&monitor.output, monitor.transform) {
+    if let Some(output) = &monitor.output {
         let (screencopy, output, screen) =
             (monitor.screencopy.clone(), output.clone(), monitor.screen);
         let banner = banner.clone();
