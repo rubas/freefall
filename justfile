@@ -33,18 +33,22 @@ build-native:
 # Cross-build for ARM Linux with Docker, into target/arm64
 build-arm64:
     docker build -t freefall-arm64 packaging/arm64
-    mkdir -p target/arm64/cargo
-    docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/src" -v "$PWD/target/arm64:/cache" freefall-arm64
+    docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/src" freefall-arm64
 
-# Build for ARM Linux and install it on a host over ssh. The previous build stays in freefall.old
+# Build for ARM Linux and install it on a host over ssh, as ~/.local/opt/freefall
 install-arm64 host: build-arm64
-    ssh {{host}} 'cd ~/.local/opt && rm -rf freefall.new && mkdir freefall.new'
-    scp -q target/arm64/target/aarch64-unknown-linux-gnu/release/{freefall,freefall-rtc,freefall-wayland} {{host}}:.local/opt/freefall.new/
-    ssh {{host}} 'cd ~/.local/opt && freefall.new/freefall --version && rm -rf freefall.old && mv freefall freefall.old && mv freefall.new freefall'
+    #!/usr/bin/env bash
+    set -euo pipefail
+    build="freefall-builds/$(git describe --always --dirty)-$(date +%s)"
+    ssh {{host}} "mkdir -p ~/.local/opt/$build"
+    scp -q target/arm64/target/aarch64-unknown-linux-gnu/release/{freefall,freefall-rtc,freefall-wayland} "{{host}}:.local/opt/$build/"
+    ssh {{host}} "set -e; cd ~/.local/opt; $build/freefall --version
+      if [ -L freefall ]; then ln -sfn \"\$(readlink freefall)\" freefall.old; fi
+      ln -sfn $build freefall"
 
 # Return a host to the build before the last install-arm64
 rollback-arm64 host:
-    ssh {{host}} 'cd ~/.local/opt && mv freefall freefall.new && mv freefall.old freefall && mv freefall.new freefall.old && freefall/freefall --version'
+    ssh {{host}} 'cd ~/.local/opt && old="$(readlink freefall.old)" && ln -sfn "$old" freefall && freefall/freefall --version'
 
 # Verify apps, typing and ink on a private Wayland display, without signaling
 test-headless *args: build-native
