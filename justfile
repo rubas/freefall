@@ -33,7 +33,7 @@ build-native:
 # Cross-build for ARM Linux with Docker, into target/arm64
 build-arm64:
     docker build -t freefall-arm64 packaging/arm64
-    docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/src" freefall-arm64
+    docker run --rm --ulimit nofile=65536 --user "$(id -u):$(id -g)" -v "$PWD:/src" freefall-arm64
 
 # Build for ARM Linux and install it on a host over ssh, as ~/.local/opt/freefall
 install-arm64 host: build-arm64
