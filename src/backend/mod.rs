@@ -7,6 +7,8 @@ mod keys;
 mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) mod portal;
+#[cfg(target_os = "linux")]
+mod screencopy;
 pub(crate) mod takeover;
 pub mod webos;
 #[cfg(any(windows, test))]
