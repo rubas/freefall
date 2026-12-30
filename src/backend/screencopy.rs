@@ -160,7 +160,12 @@ impl Session {
         }
         state.synced = false;
         conn.display().sync(&q, ());
-        wait(&mut queue, &mut state, HANDSHAKE_TIMEOUT, |s| s.synced)?;
+        // Outputs before version 4 have no name.
+        if wait(&mut queue, &mut state, HANDSHAKE_TIMEOUT, |s| s.synced).is_err()
+            || state.outputs.is_empty()
+        {
+            return Ok(None);
+        }
         let output = state
             .outputs
             .iter()
@@ -210,14 +215,18 @@ impl Session {
         let q = self.queue.handle();
         let frame = self.manager.capture_output(1, &self.output, &q, ());
         self.wait(|state| state.layouts_done || state.copied.is_some())?;
-        let layout = self
+        ensure!(
+            self.state.copied.is_none(),
+            "The compositor could not copy the output"
+        );
+        let Some(layout) = self
             .state
             .layout
-            .context("The compositor offered no buffer for the output")?;
-        if !layout.supported() || self.state.rotated.contains(&self.output) {
+            .filter(|layout| layout.supported() && !self.state.rotated.contains(&self.output))
+        else {
             frame.destroy();
             return Ok(None);
-        }
+        };
         let buffer = match self.buffer.take() {
             Some(buffer) if buffer.layout == layout => buffer,
             _ => self.allocate(layout)?,
